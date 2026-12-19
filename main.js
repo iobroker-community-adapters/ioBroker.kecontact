@@ -571,9 +571,9 @@ class Kecontact extends utils.Adapter {
                 }
             }
 
-            if (id == this.stateMaxGridPower) {
+            if (id == `${this.namespace}.${this.stateMaxGridPower}`) {
                 const oldMaxGridPowerActive = this.maxGridPowerActive;
-                this.maxGridPowerActive = this.config.maxPower > 0 || newValue > 0;
+                this.maxGridPowerActive = this.config.maxPower > 0 || Number(newValue) > 0;
                 if (oldMaxGridPowerActive != this.maxGridPowerActive) {
                     this.log.info(
                         `change of maximum grid power limitation from ${oldMaxGridPowerActive} to ${this.maxGridPowerActive}`,
@@ -725,6 +725,12 @@ class Kecontact extends utils.Adapter {
                         }
                     } else {
                         this.log.error('no states found');
+                    }
+                    if (!this.maxGridPowerActive && this.getStateDefault0(this.stateMaxGridPower) > 0) {
+                        this.log.debug(
+                            `maxGridPower limitation activated by stored value of ${this.stateMaxGridPower}: ${this.getStateDefault0(this.stateMaxGridPower)} W`,
+                        );
+                        this.maxGridPowerActive = true;
                     }
                 }
             });
@@ -1046,15 +1052,16 @@ class Kecontact extends utils.Adapter {
         if (this.config.maxPower && this.config.maxPower > 0) {
             this.maxGridPowerActive = true;
         }
+        // subscribe energy meters even if limitation is not active, as it can be activated at runtime via maxGridPower state
+        everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter1) && everythingFine;
+        everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter2) && everythingFine;
+        everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter3) && everythingFine;
+        if (this.config.wallboxNotIncluded) {
+            this.wallboxIncluded = false;
+        } else {
+            this.wallboxIncluded = true;
+        }
         if (this.maxGridPowerActive) {
-            everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter1) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter2) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateEnergyMeter3) && everythingFine;
-            if (this.config.wallboxNotIncluded) {
-                this.wallboxIncluded = false;
-            } else {
-                this.wallboxIncluded = true;
-            }
             if (everythingFine) {
                 if (
                     !(

@@ -71,6 +71,7 @@ class Kecontact extends utils.Adapter {
     // eslint-disable-next-line jsdoc/check-tag-names
     /** @type {ioBroker.Interval | undefined} */
     timerFailsafeHeartbeat = undefined; // interval object for failsafe heartbeat
+    disabledByAdapter = false; // wallbox was disabled by adapter/user with 'ena 0', so this is no failsafe event
     intervalActiceUpdate = 15 * 1000; // check current power (and calculate PV-automatics/power limitation every 15 seconds (report 2+3))
     // eslint-disable-next-line jsdoc/check-tag-names
     /** @type {Date | null} */
@@ -740,6 +741,7 @@ class Kecontact extends utils.Adapter {
         this.subscribeStates('*');
 
         this.stateChangeListeners[`${this.namespace}.${this.stateWallboxEnabled}`] = (_oldValue, newValue) => {
+            this.disabledByAdapter = !newValue;
             this.sendUdpDatagram(`ena ${newValue ? 1 : 0}`, true);
         };
         this.stateChangeListeners[`${this.namespace}.${this.stateWallboxCurrent}`] = (_oldValue, newValue) => {
@@ -889,6 +891,8 @@ class Kecontact extends utils.Adapter {
                 this.sendFailsafeHeartbeat.bind(this),
                 this.intervalFailsafeHeartbeat,
             );
+            // send first heartbeat immediately, so the failsafe timeout does not expire after a restart
+            this.sendFailsafeHeartbeat();
         }
     }
 
@@ -1482,6 +1486,7 @@ class Kecontact extends utils.Adapter {
         // stopCharging()/'currtime 0 1'
         if (this.getStateDefaultFalse(this.stateWallboxEnabled)) {
             if (this.getStateDefault0(this.stateWallboxCurrent) > 0) {
+                this.disabledByAdapter = true;
                 this.sendUdpDatagram(`ena 0`, true);
                 this.log.info(`disable charging station due to current 0`);
             } else {
@@ -2717,8 +2722,9 @@ class Kecontact extends utils.Adapter {
             if (this.getNumber(timeout) !== this.failsafeTimeout || this.getNumber(current) !== this.failsafeCurrent) {
                 this.log.info(`activating failsafe with timeout of ${this.failsafeTimeout} seconds`);
                 this.sendUdpDatagram(`failsafe ${this.failsafeTimeout} ${this.failsafeCurrent} 1`, true);
-            } else if (this.isFailsafeTriggered() && !this.isDisabledByX1()) {
+            } else if (this.isFailsafeTriggered() && !this.disabledByAdapter && !this.isDisabledByX1()) {
                 this.log.info('wallbox is in failsafe mode, enable it again');
+                this.disabledByAdapter = false;
                 this.sendUdpDatagram('ena 1', true);
                 const currentUser = this.getStateDefault0(this.stateWallboxCurrent);
                 if (currentUser >= 6000) {

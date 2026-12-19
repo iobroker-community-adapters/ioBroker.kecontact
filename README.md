@@ -129,6 +129,7 @@ A german description of how the adapter works can be found [here](kecontact.md)
 * (Sneak-L8) fix host name issue [[#642](https://github.com/iobroker-community-adapters/ioBroker.kecontact/issues/642)]
 * (Sneak-L8) use build-in ioBroker messageBox to communicate between adapter instances instead of state internal.message (state can be deleted after update)
 * (GermanBluefox) respect automatic.1p3pCharging also when photovoltaics automatic is inactive (#643)
+* (GermanBluefox) failsafe mode: do not re-enable wallbox after it was stopped by the adapter itself [[#659](https://github.com/iobroker-community-adapters/ioBroker.kecontact/issues/659)]
 
 ### 3.9.0 (2026-11-03)
 * (copilot) Adapter requires node.js >= 22.19.0 now

@@ -240,12 +240,12 @@
                     "lg": 1,
                     "xl": 1
                 },
-                "addpower": {
+                "minTime": {
                     "type": "number",
-                    "label": "addPower2",
+                    "label": "minTime",
                     "min": 0,
                     "default": 300,
-                    "tooltip": "tooltip_addPower2",
+                    "tooltip": "tooltip_minTime",
                     "xs": 12,
                     "sm": 11,
                     "md": 5,

@@ -125,6 +125,7 @@ A german description of how the adapter works can be found [here](kecontact.md)
 -->
 
 ### **WORK IN PROGRESS**
+* fix: minimum charging time (`minTime`) could not be set in admin UI because the field was named `addpower` since v3.7.0
 * (FernetMenta) new option to activate the failsafe mode of the wallbox for §14a EnWG
 * (Sneak-L8) fix host name issue [[#642](https://github.com/iobroker-community-adapters/ioBroker.kecontact/issues/642)]
 * (Sneak-L8) use build-in ioBroker messageBox to communicate between adapter instances instead of state internal.message (state can be deleted after update)

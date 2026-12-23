@@ -263,6 +263,7 @@ describe('stopCharging', () => {
         expect(datagrams).to.deep.equal([['ena 0', true]]);
         expect(regulateCalls).to.deep.equal([]);
         expect(resetCalls).to.equal(0);
+        expect(adapter.disabledByAdapter).to.equal(true);
     });
 
     it('regulates to zero and resets session data when no current is flowing', () => {
@@ -675,6 +676,14 @@ describe('failsafe mode for §14a EnWG', () => {
                 ['ena 1', true],
                 ['curr 16000', true],
             ]);
+            expect(adapter.disabledByAdapter).to.equal(false);
+        });
+        it('does nothing, if wallbox was disabled by the adapter itself', () => {
+            const adapter = createFailsafeAdapter(true);
+            setWallboxStates(adapter, failsafeTriggered);
+            adapter.disabledByAdapter = true;
+            adapter.checkFailsafe();
+            expect(adapter.datagrams).to.deep.equal([]);
         });
         it('does not set a current below 6000 mA', () => {
             const adapter = createFailsafeAdapter(true);

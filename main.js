@@ -594,7 +594,7 @@ class Kecontact extends utils.Adapter {
     }
 
     /**
-     * @param {{ port: number, bindAddress?: string, multicastLoopback?: boolean, onMessage: (message: any, remote: any) => void, errorLabel: string, listeningLabel: string, isStillActive: () => boolean }} options socket configuration
+     * @param {{ port: number, bindAddress?: string, multicastLoopback?: boolean, onMessage: (message: any, remote: any) => void, errorLabel: string, listeningLabel: string, isStillActive: () => boolean, onClose?: () => void }} options socket configuration
      * @returns {import('dgram').Socket} the created UDP socket
      */
     createRxSocket({
@@ -605,12 +605,20 @@ class Kecontact extends utils.Adapter {
         errorLabel,
         listeningLabel,
         isStillActive,
+        onClose,
     }) {
         const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
         socket.on('error', err => {
             if (isStillActive()) {
                 this.log.error(`RxSocket${errorLabel} error: ${err.message}\n${err.stack}`);
-                socket.close();
+                try {
+                    socket.close();
+                } catch {
+                    // socket already closed (e.g. bind failed) - nothing to do
+                }
+                if (onClose) {
+                    onClose();
+                }
             }
         });
         socket.on('listening', () => {
@@ -619,8 +627,12 @@ class Kecontact extends utils.Adapter {
                 if (multicastLoopback) {
                     socket.setMulticastLoopback(true);
                 }
-                const address = socket.address();
-                this.log.debug(`UDP ${listeningLabel}server listening on ${address.address}:${address.port}`);
+                try {
+                    const address = socket.address();
+                    this.log.debug(`UDP ${listeningLabel}server listening on ${address.address}:${address.port}`);
+                } catch (e) {
+                    this.log.debug(`UDP ${listeningLabel}server listening address unavailable: ${e}`);
+                }
             }
         });
         socket.on('message', onMessage);
@@ -642,6 +654,9 @@ class Kecontact extends utils.Adapter {
             errorLabel: 'Reports',
             listeningLabel: '',
             isStillActive: () => this.rxSocketReports !== null,
+            onClose: () => {
+                this.rxSocketReports = null;
+            },
         });
 
         this.rxSocketBroadcast = this.createRxSocket({
@@ -651,6 +666,9 @@ class Kecontact extends utils.Adapter {
             errorLabel: 'Broadcast',
             listeningLabel: 'broadcast ',
             isStillActive: () => this.rxSocketBroadcast !== null,
+            onClose: () => {
+                this.rxSocketBroadcast = null;
+            },
         });
     }
 

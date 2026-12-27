@@ -303,6 +303,130 @@ describe('stopCharging', () => {
         expect(regulateCalls).to.deep.equal([]);
         expect(resetCalls).to.equal(0);
     });
+
+    describe('issue #662 - wallbox is still charging although it is disabled', () => {
+        function createStillChargingAdapter() {
+            const adapter = createAdapter();
+            adapter.setStateInternal(adapter.stateWallboxEnabled, false);
+            adapter.setStateInternal(adapter.stateWallboxState, 3);
+            adapter.setStateInternal(adapter.stateWallboxCurrent, 6000);
+
+            const datagrams = [];
+            adapter.sendUdpDatagram = (...args) => datagrams.push(args);
+            const warnings = [];
+            adapter.log.warn = message => warnings.push(message);
+            return { adapter, datagrams, warnings };
+        }
+
+        // Simulate that the retry interval has elapsed since first detection or last attempt.
+        function stopAfterInterval(adapter) {
+            adapter.stopRetryTimestamp = Date.now() - adapter.stopRetryInterval;
+            adapter.stopCharging();
+        }
+
+        function fireStateChange(adapter, id, val) {
+            adapter.onStateChange(`${adapter.namespace}.${id}`, { val, ack: true });
+        }
+
+        it('sends nothing on first detection', () => {
+            const { adapter, datagrams, warnings } = createStillChargingAdapter();
+
+            adapter.stopCharging();
+
+            expect(datagrams).to.deep.equal([]);
+            expect(warnings).to.deep.equal([]);
+            expect(adapter.stopRetryTimestamp).to.be.greaterThan(0);
+        });
+
+        it('repeats the stop once per interval', () => {
+            const { adapter, datagrams, warnings } = createStillChargingAdapter();
+
+            adapter.stopCharging();
+            adapter.stopRetryTimestamp = Date.now() - adapter.stopRetryInterval / 2;
+            adapter.stopCharging();
+            expect(datagrams).to.deep.equal([]);
+
+            stopAfterInterval(adapter);
+            expect(datagrams).to.deep.equal([['ena 0', true]]);
+            expect(warnings).to.have.length(1);
+            expect(adapter.disabledByAdapter).to.equal(true);
+
+            adapter.stopCharging();
+            expect(datagrams).to.have.length(1);
+
+            stopAfterInterval(adapter);
+            expect(datagrams).to.have.length(2);
+        });
+
+        it('gives up after five attempts and warns about it only once', () => {
+            const { adapter, datagrams, warnings } = createStillChargingAdapter();
+
+            adapter.stopCharging();
+            for (let i = 0; i < 5; i++) {
+                stopAfterInterval(adapter);
+            }
+            expect(datagrams).to.have.length(5);
+            expect(warnings).to.have.length(5);
+
+            // the last attempt also gets the full interval to take effect
+            adapter.stopCharging();
+            expect(warnings).to.have.length(5);
+
+            stopAfterInterval(adapter);
+            stopAfterInterval(adapter);
+            expect(datagrams).to.have.length(5);
+            expect(warnings).to.have.length(6);
+            expect(warnings[5]).to.include('ignores stop');
+        });
+
+        it('sends nothing when charging is interrupted (state 5)', () => {
+            const { adapter, datagrams } = createStillChargingAdapter();
+            adapter.setStateInternal(adapter.stateWallboxState, 5);
+
+            adapter.stopCharging();
+            stopAfterInterval(adapter);
+
+            expect(datagrams).to.deep.equal([]);
+        });
+
+        it('starts over when the wallbox leaves state 3', () => {
+            const { adapter, datagrams } = createStillChargingAdapter();
+            adapter.stopCharging();
+            stopAfterInterval(adapter);
+
+            fireStateChange(adapter, adapter.stateWallboxState, 5);
+            expect(adapter.stopRetryAttempts).to.equal(0);
+            expect(adapter.stopRetryTimestamp).to.equal(0);
+
+            fireStateChange(adapter, adapter.stateWallboxState, 3);
+            adapter.stopCharging();
+            expect(datagrams).to.have.length(1);
+        });
+
+        it('starts over when the wallbox is enabled again', () => {
+            const { adapter } = createStillChargingAdapter();
+            adapter.stopCharging();
+            stopAfterInterval(adapter);
+
+            fireStateChange(adapter, adapter.stateWallboxEnabled, true);
+
+            expect(adapter.stopRetryAttempts).to.equal(0);
+            expect(adapter.stopRetryTimestamp).to.equal(0);
+        });
+
+        it('keeps the counter when the wallbox reports unchanged states', () => {
+            const { adapter } = createStillChargingAdapter();
+            adapter.stopCharging();
+            stopAfterInterval(adapter);
+            const timestamp = adapter.stopRetryTimestamp;
+
+            fireStateChange(adapter, adapter.stateWallboxState, 3);
+            fireStateChange(adapter, adapter.stateWallboxEnabled, false);
+
+            expect(adapter.stopRetryAttempts).to.equal(1);
+            expect(adapter.stopRetryTimestamp).to.equal(timestamp);
+        });
+    });
 });
 
 describe('issue #591 - state 5 recovery retries', () => {

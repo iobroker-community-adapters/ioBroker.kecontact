@@ -82,6 +82,10 @@ class Kecontact extends utils.Adapter {
     state5RecoveryLastAttempt = 0;
     state5RecoveryMaxAttempts = 3;
     state5RecoveryInterval = 10 * 60 * 1000;
+    stopRetryAttempts = 0;
+    stopRetryTimestamp = 0; // time of first detection that wallbox ignores the stop or of the last retry
+    stopRetryMaxAttempts = 5;
+    stopRetryInterval = 60 * 1000;
     loadChargingSessions = false;
     photovoltaicsActive = false; // is photovoltaics automatic active?
     useX1switchForAutomatic = true;
@@ -486,6 +490,14 @@ class Kecontact extends utils.Adapter {
                         }
                     }
                 }
+            }
+
+            // if wallbox is no longer charging or was enabled again, a pending retry to stop charging is obsolete
+            if (
+                (id == `${this.namespace}.${this.stateWallboxState}` && this.getNumber(newValue) != 3) ||
+                (id == `${this.namespace}.${this.stateWallboxEnabled}` && this.getBoolean(newValue))
+            ) {
+                this.resetStopRetry();
             }
 
             // if the Wallbox has been disabled or enabled.
@@ -1491,6 +1503,7 @@ class Kecontact extends utils.Adapter {
         // only stop charging when wallbox is currently allowed to charge
         // if wallbox is currently not allowed to charge, skip the stop process, so that we do NOT spam
         // stopCharging()/'currtime 0 1'
+        // exception: wallbox is still charging although it is disabled, then the stop is repeated (issue #662)
         if (this.getStateDefaultFalse(this.stateWallboxEnabled)) {
             if (this.getStateDefault0(this.stateWallboxCurrent) > 0) {
                 this.disabledByAdapter = true;
@@ -1500,7 +1513,45 @@ class Kecontact extends utils.Adapter {
                 this.regulateWallbox(0);
                 this.resetChargingSessionData();
             }
+        } else if (this.getStateDefault0(this.stateWallboxState) == 3) {
+            this.retryStopCharging();
         }
+    }
+
+    /**
+     * Repeats 'ena 0' for a limited number of times, if the wallbox is still charging although it is already disabled
+     */
+    retryStopCharging() {
+        if (this.stopRetryTimestamp == 0) {
+            // give wallbox some time to process the stop
+            this.stopRetryTimestamp = Date.now();
+            return;
+        }
+        if (
+            this.stopRetryAttempts > this.stopRetryMaxAttempts ||
+            Date.now() - this.stopRetryTimestamp < this.stopRetryInterval
+        ) {
+            return;
+        }
+        this.stopRetryAttempts++;
+        if (this.stopRetryAttempts > this.stopRetryMaxAttempts) {
+            // exceeding the maximum also ensures that this warning is only logged once
+            this.log.warn(
+                `wallbox ignores stop of charging, giving up after ${this.stopRetryMaxAttempts} additional attempts`,
+            );
+            return;
+        }
+        this.stopRetryTimestamp = Date.now();
+        this.disabledByAdapter = true;
+        this.sendUdpDatagram(`ena 0`, true);
+        this.log.warn(
+            `wallbox is still charging although it is disabled, stop charging again (attempt ${this.stopRetryAttempts} of ${this.stopRetryMaxAttempts})`,
+        );
+    }
+
+    resetStopRetry() {
+        this.stopRetryAttempts = 0;
+        this.stopRetryTimestamp = 0;
     }
 
     regulateWallbox(milliAmpere) {

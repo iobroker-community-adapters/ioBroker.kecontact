@@ -9,24 +9,27 @@
 const utils = require('@iobroker/adapter-core');
 
 // Load your modules here, e.g.:
-const dgram = require('node:dgram');
 const dns = require('node:dns/promises');
-const axios = require('axios');
 const I18n = require('@iobroker/adapter-core').I18n;
 const helpers = require('./lib/helpers');
+const charging = require('./lib/charging');
+const energy = require('./lib/energy');
+const firmware = require('./lib/firmware');
+const failsafe = require('./lib/failsafe');
+const udp = require('./lib/udp');
 
 class Kecontact extends utils.Adapter {
     DEFAULT_UDP_PORT = 7090;
     BROADCAST_UDP_PORT = 7092;
 
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     txSocket = null;
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     rxSocketReports = null;
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     rxSocketBroadcast = null;
     // eslint-disable-next-line jsdoc/check-tag-names
     /** @type {Set<string>} */
@@ -597,79 +600,12 @@ class Kecontact extends utils.Adapter {
      * @param {{ port: number, bindAddress?: string, multicastLoopback?: boolean, onMessage: (message: any, remote: any) => void, errorLabel: string, listeningLabel: string, isStillActive: () => boolean, onClose?: () => void }} options socket configuration
      * @returns {import('dgram').Socket} the created UDP socket
      */
-    createRxSocket({
-        port,
-        bindAddress = undefined,
-        multicastLoopback = false,
-        onMessage,
-        errorLabel,
-        listeningLabel,
-        isStillActive,
-        onClose,
-    }) {
-        const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-        socket.on('error', err => {
-            if (isStillActive()) {
-                this.log.error(`RxSocket${errorLabel} error: ${err.message}\n${err.stack}`);
-                try {
-                    socket.close();
-                } catch {
-                    // socket already closed (e.g. bind failed) - nothing to do
-                }
-                if (onClose) {
-                    onClose();
-                }
-            }
-        });
-        socket.on('listening', () => {
-            if (isStillActive()) {
-                socket.setBroadcast(true);
-                if (multicastLoopback) {
-                    socket.setMulticastLoopback(true);
-                }
-                try {
-                    const address = socket.address();
-                    this.log.debug(`UDP ${listeningLabel}server listening on ${address.address}:${address.port}`);
-                } catch (e) {
-                    this.log.debug(`UDP ${listeningLabel}server listening address unavailable: ${e}`);
-                }
-            }
-        });
-        socket.on('message', onMessage);
-        if (bindAddress) {
-            socket.bind(port, bindAddress);
-        } else {
-            socket.bind(port);
-        }
-        return socket;
+    createRxSocket(options) {
+        return udp.createRxSocket(this, options);
     }
 
     setupUdpCommunication() {
-        this.txSocket = dgram.createSocket('udp4');
-
-        this.rxSocketReports = this.createRxSocket({
-            port: this.DEFAULT_UDP_PORT,
-            bindAddress: '0.0.0.0',
-            onMessage: this.handleWallboxMessage.bind(this),
-            errorLabel: 'Reports',
-            listeningLabel: '',
-            isStillActive: () => this.rxSocketReports !== null,
-            onClose: () => {
-                this.rxSocketReports = null;
-            },
-        });
-
-        this.rxSocketBroadcast = this.createRxSocket({
-            port: this.BROADCAST_UDP_PORT,
-            multicastLoopback: true,
-            onMessage: this.handleWallboxBroadcast.bind(this),
-            errorLabel: 'Broadcast',
-            listeningLabel: 'broadcast ',
-            isStillActive: () => this.rxSocketBroadcast !== null,
-            onClose: () => {
-                this.rxSocketBroadcast = null;
-            },
-        });
+        udp.setupUdpCommunication(this);
     }
 
     initializeInternalStateValues() {
@@ -1120,40 +1056,20 @@ class Kecontact extends utils.Adapter {
     }
 
     isMessageFromWallboxOfThisInstance(remote) {
-        return this.hostAddresses.has(remote.address);
+        return udp.isMessageFromWallboxOfThisInstance(this, remote);
     }
 
     sendMessageToOtherInstances(message, remote) {
-        const payload = {
-            sourceAddress: remote.address,
-            message: message.toString().trim(),
-        };
-        try {
-            this.sendTo(this.name, 'wallboxMessage', payload);
-        } catch (err) {
-            this.log.error(`Could not forward wallbox message from ${remote.address}: ${err.message}`);
-        }
+        udp.sendMessageToOtherInstances(this, message, remote);
     }
 
     // handle incomming message from wallbox
     handleWallboxMessage(message, remote) {
-        this.log.debug(`UDP datagram from ${remote.address}:${remote.port}: "${message}"`);
-        if (this.isMessageFromWallboxOfThisInstance(remote)) {
-            // handle only message from wallbox linked to this instance, ignore other wallboxes sending broadcasts
-            // Mark that connection is established by incomming data
-            this.handleMessage(message, 'received');
-        } else {
-            this.sendMessageToOtherInstances(message, remote);
-        }
+        udp.handleWallboxMessage(this, message, remote);
     }
 
-    // handle incomming broadcast message from wallbox
     handleWallboxBroadcast(message, remote) {
-        this.log.debug(`UDP broadcast datagram from ${remote.address}:${remote.port}: "${message}"`);
-        if (this.isMessageFromWallboxOfThisInstance(remote)) {
-            // handle only message from wallbox linked to this instance, ignore other wallboxes sending broadcasts
-            this.handleMessage(message, 'broadcast');
-        }
+        udp.handleWallboxBroadcast(this, message, remote);
     }
 
     handleMessage(message, origin) {
@@ -1268,11 +1184,7 @@ class Kecontact extends utils.Adapter {
      * @returns number of strategy (1-4) or 0 if none
      */
     getBatteryStorageStrategy() {
-        const strategy = this.getStateDefault0(this.stateBatteryStrategy);
-        if (strategy > 0) {
-            return strategy;
-        }
-        return this.batteryStrategy;
+        return energy.getBatteryStorageStrategy(this);
     }
 
     /**
@@ -1281,7 +1193,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isNotUsingBatteryWithPrioOnVehicle() {
-        return this.getBatteryStorageStrategy() == 1;
+        return energy.isNotUsingBatteryWithPrioOnVehicle(this);
     }
 
     /**
@@ -1290,7 +1202,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isNotUsingBatteryWithPrioOnBattery() {
-        return this.getBatteryStorageStrategy() == 2;
+        return energy.isNotUsingBatteryWithPrioOnBattery(this);
     }
 
     /**
@@ -1299,7 +1211,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isUsingBatteryForMinimumChargingOfVehicle() {
-        return this.getBatteryStorageStrategy() == 3;
+        return energy.isUsingBatteryForMinimumChargingOfVehicle(this);
     }
 
     /**
@@ -1308,7 +1220,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isUsingBatteryForFullChargingOfVehicle() {
-        return this.getBatteryStorageStrategy() == 4;
+        return energy.isUsingBatteryForFullChargingOfVehicle(this);
     }
 
     /**
@@ -1387,135 +1299,35 @@ class Kecontact extends utils.Adapter {
     }
 
     resetChargingSessionData() {
-        this.setStateAck(this.stateChargeTimestamp, null);
-        this.setStateAck(this.stateConsumptionTimestamp, null);
+        charging.resetChargingSessionData(this);
     }
 
     saveChargingSessionData() {
-        const plugTimestamp = this.getStateAsDate(this.statePlugTimestamp);
-        if (plugTimestamp == null) {
-            this.setStateAck(this.stateLastChargeStart, null);
-        } else {
-            this.setStateAck(this.stateLastChargeStart, plugTimestamp.toString());
-        }
-        this.setStateAck(this.stateLastChargeFinish, new Date().toString());
-        this.setStateAck(this.stateLastChargeAmount, this.getStateDefault0(this.stateWallboxChargeAmount) / 1000);
+        charging.saveChargingSessionData(this);
     }
 
     stopCharging() {
-        // only stop charging when wallbox is currently allowed to charge
-        // if wallbox is currently not allowed to charge, skip the stop process, so that we do NOT spam
-        // stopCharging()/'currtime 0 1'
-        // exception: wallbox is still charging although it is disabled, then the stop is repeated (issue #662)
-        if (this.getStateDefaultFalse(this.stateWallboxEnabled)) {
-            if (this.getStateDefault0(this.stateWallboxCurrent) > 0) {
-                this.disabledByAdapter = true;
-                this.sendUdpDatagram(`ena 0`, true);
-                this.log.info(`disable charging station due to current 0`);
-            } else {
-                this.regulateWallbox(0);
-                this.resetChargingSessionData();
-            }
-        } else if (this.getStateDefault0(this.stateWallboxState) == 3) {
-            this.retryStopCharging();
-        }
+        charging.stopCharging(this);
     }
 
-    /**
-     * Repeats 'ena 0' for a limited number of times, if the wallbox is still charging although it is already disabled
-     */
     retryStopCharging() {
-        if (this.stopRetryTimestamp == 0) {
-            // give wallbox some time to process the stop
-            this.stopRetryTimestamp = Date.now();
-            return;
-        }
-        if (
-            this.stopRetryAttempts > this.stopRetryMaxAttempts ||
-            Date.now() - this.stopRetryTimestamp < this.stopRetryInterval
-        ) {
-            return;
-        }
-        this.stopRetryAttempts++;
-        if (this.stopRetryAttempts > this.stopRetryMaxAttempts) {
-            // exceeding the maximum also ensures that this warning is only logged once
-            this.log.warn(
-                `wallbox ignores stop of charging, giving up after ${this.stopRetryMaxAttempts} additional attempts`,
-            );
-            return;
-        }
-        this.stopRetryTimestamp = Date.now();
-        this.disabledByAdapter = true;
-        this.sendUdpDatagram(`ena 0`, true);
-        this.log.warn(
-            `wallbox is still charging although it is disabled, stop charging again (attempt ${this.stopRetryAttempts} of ${this.stopRetryMaxAttempts})`,
-        );
+        charging.retryStopCharging(this);
     }
 
     resetStopRetry() {
-        this.stopRetryAttempts = 0;
-        this.stopRetryTimestamp = 0;
+        charging.resetStopRetry(this);
     }
 
     regulateWallbox(milliAmpere) {
-        let oldValue = 0;
-        if (this.getStateDefaultFalse(this.stateWallboxEnabled) || this.getStateDefault0(this.stateWallboxState) == 3) {
-            oldValue = this.getStateDefault0(this.stateWallboxCurrent);
-        }
-
-        if (this.isNoChargingDueToInteruptedStateOfWallbox(milliAmpere)) {
-            if (milliAmpere > 0) {
-                this.log.debug('No charging due to interupted charging station');
-            }
-            return;
-        }
-
-        const isState5RecoveryAttempt =
-            milliAmpere > 0 && this.isPvAutomaticsActive() && this.getStateDefault0(this.stateWallboxState) == 5;
-        if (isState5RecoveryAttempt) {
-            oldValue = 0;
-        }
-
-        if (milliAmpere != oldValue) {
-            if (milliAmpere == 0) {
-                this.log.info(`stop charging ${this.isMaxPowerCalculation === true ? ' (maxPower)' : ''}`);
-            } else if (oldValue == 0) {
-                this.log.info(
-                    `(re)start charging with ${milliAmpere}mA${this.isMaxPowerCalculation === true ? ' (maxPower)' : ''}`,
-                );
-            } else {
-                const text = `regulate wallbox from ${oldValue} to ${milliAmpere}mA${
-                    this.isMaxPowerCalculation === true ? ' (maxPower)' : ''
-                }`;
-                if (this.isMaxPowerCalculation === true && !this.isVehiclePlugged()) {
-                    this.log.debug(text);
-                } else {
-                    this.logInfoOrDebug(text);
-                }
-            }
-            this.sendUdpDatagram(`currtime ${milliAmpere} 1`, true);
-            if (isState5RecoveryAttempt) {
-                this.state5RecoveryAttempts++;
-                this.state5RecoveryLastAttempt = Date.now();
-            }
-        }
+        charging.regulateWallbox(this, milliAmpere);
     }
 
     initChargingSession() {
-        this.resetChargingSessionData();
-        this.setStateAck(this.statePlugTimestamp, new Date().toString());
-        this.setStateAck(this.stateAuthPlugTimestamp, null);
-        this.setStateAck(this.stateSessionId, null);
-        this.setStateAck(this.stateRfidTag, null);
-        this.setStateAck(this.stateRfidClass, null);
-        this.displayChargeMode();
+        charging.initChargingSession(this);
     }
 
     finishChargingSession() {
-        this.saveChargingSessionData();
-        this.setStateAck(this.statePlugTimestamp, null);
-        this.setStateAck(this.stateAuthPlugTimestamp, null);
-        this.resetChargingSessionData();
+        charging.finishChargingSession(this);
     }
 
     /**
@@ -1542,18 +1354,7 @@ class Kecontact extends utils.Adapter {
      * @returns SoC
      */
     getMinimumBatteryStorageSocForCharging() {
-        const dynamicValue = this.getStateDefault0(this.stateMinimumSoCOfBatteryStorage);
-        const fixValue = this.config.batteryMinSoC;
-        let value;
-        if (dynamicValue > 0 && dynamicValue >= fixValue) {
-            value = dynamicValue;
-        } else {
-            value = fixValue;
-        }
-        if (value > 0 && value <= 100) {
-            return value;
-        }
-        return 0;
+        return energy.getMinimumBatteryStorageSocForCharging(this);
     }
 
     /**
@@ -1564,36 +1365,7 @@ class Kecontact extends utils.Adapter {
      * @returns delta to be added to surplus for available power for charging vehicle.
      */
     getBatteryStoragePower(isFullPowerRequested) {
-        // Beispiel: Surplus = 2000W
-        // Batterie entladen mit 1000W
-        // Max. Leistung Batterie: 2500W
-        const batteryPower =
-            this.getStateDefault0(this.config.stateBatteryCharging) -
-            this.getStateDefault0(this.config.stateBatteryDischarging);
-        if (this.isNotUsingBatteryWithPrioOnBattery()) {
-            if (this.getStateDefault0(this.config.stateBatterySoC) >= this.config.batteryLimitSoC) {
-                // At or above the limit, charging power of the battery must not be counted as surplus.
-                return batteryPower > 0 ? 0 : batteryPower;
-            }
-            return batteryPower - this.getBatteryChargePower();
-        }
-        if (
-            this.isNotUsingBatteryWithPrioOnVehicle() ||
-            (this.isUsingBatteryForMinimumChargingOfVehicle() && isFullPowerRequested === false)
-        ) {
-            return batteryPower;
-        }
-        if (
-            this.isUsingBatteryForFullChargingOfVehicle() ||
-            (this.isUsingBatteryForMinimumChargingOfVehicle() && isFullPowerRequested === true)
-        ) {
-            const maxBatteryPower =
-                this.getStateDefault0(this.config.stateBatterySoC) > this.getMinimumBatteryStorageSocForCharging()
-                    ? this.getBatteryDischargePower()
-                    : 0;
-            return maxBatteryPower + batteryPower;
-        }
-        return 0;
+        return energy.getBatteryStoragePower(this, isFullPowerRequested);
     }
 
     /**
@@ -1602,7 +1374,7 @@ class Kecontact extends utils.Adapter {
      * @returns power in watts with which battery can be discharged
      */
     getBatteryDischargePower() {
-        return this.config.batteryPower;
+        return energy.getBatteryDischargePower(this);
     }
 
     /**
@@ -1611,10 +1383,7 @@ class Kecontact extends utils.Adapter {
      * @returns power in watts with which battery can be charged
      */
     getBatteryChargePower() {
-        if (this.config.batteryChargePower > 0) {
-            return this.config.batteryChargePower;
-        }
-        return this.config.batteryPower;
+        return energy.getBatteryChargePower(this);
     }
 
     /**
@@ -1624,14 +1393,7 @@ class Kecontact extends utils.Adapter {
      * @returns the available surplus without considering the wallbox power currently used for charging or negative value is case of grid consumption.
      */
     getSurplusWithoutWallbox(isFullBatteryStoragePowerRequested = false) {
-        let power =
-            this.getStateDefault0(this.config.stateSurplus) -
-            this.getStateDefault0(this.config.stateRegard) +
-            this.getBatteryStoragePower(isFullBatteryStoragePowerRequested);
-        if (this.config.statesIncludeWallbox) {
-            power += this.getWallboxPowerInWatts();
-        }
-        return power;
+        return energy.getSurplusWithoutWallbox(this, isFullBatteryStoragePowerRequested);
     }
 
     /**
@@ -1640,14 +1402,7 @@ class Kecontact extends utils.Adapter {
      * @returns the available power in watts not including the wallbox power itself.
      */
     getTotalPower() {
-        let result =
-            this.getStateDefault0(this.config.stateEnergyMeter1) +
-            this.getStateDefault0(this.config.stateEnergyMeter2) +
-            this.getStateDefault0(this.config.stateEnergyMeter3);
-        if (this.wallboxIncluded) {
-            result -= this.getWallboxPowerInWatts();
-        }
-        return result;
+        return energy.getTotalPower(this);
     }
 
     /**
@@ -1656,14 +1411,7 @@ class Kecontact extends utils.Adapter {
      * @returns the maximum grid power allowed in watts
      */
     getMaxGridPower() {
-        if (this.maxGridPowerActive !== true) {
-            return 0;
-        }
-        const maxGridPower = this.getStateDefault0(this.stateMaxGridPower);
-        if (maxGridPower == 0) {
-            return this.config.maxPower;
-        }
-        return maxGridPower;
+        return energy.getMaxGridPower(this);
     }
 
     /**
@@ -1672,13 +1420,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total power available in watts
      */
     getTotalPowerAvailable() {
-        // Wenn keine Leistungsbegrenzung eingestellt ist, dann max. liefern
-        const maxGridPower = this.getMaxGridPower();
-        if (maxGridPower > 0) {
-            this.lastGridPower = this.getTotalPower();
-            return maxGridPower - this.lastGridPower;
-        }
-        return 999999; // return default maximum
+        return energy.getTotalPowerAvailable(this);
     }
 
     /**
@@ -1687,7 +1429,7 @@ class Kecontact extends utils.Adapter {
      * @returns factor for multiplying value to bring them to mA
      */
     getAmperageFactor() {
-        return this.config.amperageUnit === 'A' ? 1000 : 1;
+        return energy.getAmperageFactor(this);
     }
 
     /**
@@ -1696,36 +1438,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total current available in mA
      */
     getTotalAmperageAvailable() {
-        // Wenn keine Leistungsbegrenzung eingestelt ist, dann max. liefern
-        if (this.maxAmperageActive && this.config.maxAmperage > 0) {
-            if (this.getWallboxType() === this.TYPE_D_EDITION) {
-                this.log.warn('Amperage limitation not possible with Keba Deutschland-Edition! Limitation disabled.');
-                this.maxAmperageActive = false;
-            } else {
-                const amperageFactor = this.getAmperageFactor();
-                this.lastAmperagePhase1 = this.getStateDefault0(this.config.stateAmperagePhase1) * amperageFactor;
-                this.lastAmperagePhase2 = this.getStateDefault0(this.config.stateAmperagePhase2) * amperageFactor;
-                this.lastAmperagePhase3 = this.getStateDefault0(this.config.stateAmperagePhase3) * amperageFactor;
-                const amperageWallbox1 = this.getStateDefault0(this.stateWallboxPhase1);
-                const amperageWallbox2 = this.getStateDefault0(this.stateWallboxPhase2);
-                const amperageWallbox3 = this.getStateDefault0(this.stateWallboxPhase3);
-                const amperageAvailable1 = this.config.maxAmperage - (this.lastAmperagePhase1 - amperageWallbox1);
-                const amperageAvailable2 = this.config.maxAmperage - (this.lastAmperagePhase2 - amperageWallbox2);
-                const amperageAvailable3 = this.config.maxAmperage - (this.lastAmperagePhase3 - amperageWallbox3);
-                this.log.debug(
-                    `amperage of mains: ${this.lastAmperagePhase1}/${this.lastAmperagePhase2}/${
-                        this.lastAmperagePhase3
-                    }, amperage of charging station: ${amperageWallbox1}/${amperageWallbox2}/${
-                        amperageWallbox3
-                    } => available: ${amperageAvailable1}/${amperageAvailable2}/${amperageAvailable3}`,
-                );
-                return this.getRoundedAmperage(
-                    Math.min(amperageAvailable1, amperageAvailable2, amperageAvailable3),
-                    true,
-                );
-            }
-        }
-        return this.getRoundedAmperage(this.getMaxCurrent(), true); // return default maximum
+        return energy.getTotalAmperageAvailable(this);
     }
 
     /**
@@ -1734,14 +1447,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total current available in mA
      */
     getMaxCurrentEnWG() {
-        if (this.isEnWGDefined() && this.isEnWGActive()) {
-            if (this.config.dynamicEnWG === true) {
-                const allowedPower = (3 * this.voltage * this.maxCurrentEnWG) / 1000;
-                return this.getAmperage(allowedPower + this.getSurplusWithoutWallbox(), this.get1p3pPhases(), true);
-            }
-            return this.maxCurrentEnWG;
-        }
-        return -1; // no value defined
+        return energy.getMaxCurrentEnWG(this);
     }
 
     /**
@@ -1750,15 +1456,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if EnWG limitation is defined and active
      */
     isEnWGActive() {
-        const stateName = this.config.stateEnWG;
-        const value = this.getStateInternal(stateName);
-        if (typeof value == 'boolean') {
-            return value;
-        } else if (typeof value == 'number') {
-            return value > 0;
-        }
-        this.log.error(`unhandled type ${typeof value} for state ${stateName}`);
-        return false;
+        return energy.isEnWGActive(this);
     }
 
     /**
@@ -1792,7 +1490,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if EnWG limiting is defined oin config
      */
     isEnWGDefined() {
-        return this.isForeignStateSpecified(this.config.stateEnWG);
+        return energy.isEnWGDefined(this);
     }
 
     /**
@@ -2634,36 +2332,14 @@ class Kecontact extends utils.Adapter {
     }
 
     requestReports() {
-        this.requestDeviceDataReport();
-        this.requestChargingDataReport();
+        udp.requestReports(this);
     }
 
     /**
      * Sets failsafe settings of wallbox (stored persistently) according to config, if they differ from the wallbox values
      */
     checkFailsafe() {
-        const timeout = this.getStateInternal(this.stateWallboxTimeoutFailsafe);
-        const current = this.getStateInternal(this.stateWallboxCurrentFailsafe);
-        if (timeout == null || current == null) {
-            return;
-        }
-        if (this.config.failsafeEnWG === true) {
-            if (this.getNumber(timeout) !== this.failsafeTimeout || this.getNumber(current) !== this.failsafeCurrent) {
-                this.log.info(`activating failsafe with timeout of ${this.failsafeTimeout} seconds`);
-                this.sendUdpDatagram(`failsafe ${this.failsafeTimeout} ${this.failsafeCurrent} 1`, true);
-            } else if (this.isFailsafeTriggered() && !this.disabledByAdapter && !this.isDisabledByX1()) {
-                this.log.info('wallbox is in failsafe mode, enable it again');
-                this.disabledByAdapter = false;
-                this.sendUdpDatagram('ena 1', true);
-                const currentUser = this.getStateDefault0(this.stateWallboxCurrent);
-                if (currentUser >= 6000) {
-                    this.sendUdpDatagram(`curr ${currentUser}`, true);
-                }
-            }
-        } else if (this.getNumber(timeout) !== 0) {
-            this.log.info('deactivating failsafe');
-            this.sendUdpDatagram('failsafe 0 0 1', true);
-        }
+        failsafe.checkFailsafe(this);
     }
 
     /**
@@ -2672,11 +2348,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if failsafe mode was triggered
      */
     isFailsafeTriggered() {
-        return (
-            !this.getStateDefaultFalse(this.stateWallboxEnabledBySystem) &&
-            this.getStateDefault0(this.stateWallboxOfferedCurrent) ===
-                this.getStateDefault0(this.stateWallboxCurrentFailsafe)
-        );
+        return failsafe.isFailsafeTriggered(this);
     }
 
     /**
@@ -2685,69 +2357,52 @@ class Kecontact extends utils.Adapter {
      * @returns true, if wallbox is disabled by X1
      */
     isDisabledByX1() {
-        const dipSwitch1 = parseInt(this.getStateInternal(this.stateWallboxDipSwitch1), 16);
-        return (dipSwitch1 & this.dipSwitchX1) !== 0 && !this.getStateDefaultFalse(this.stateX1input);
+        return failsafe.isDisabledByX1(this);
     }
 
     /**
      * Sends enable state to wallbox regularly to prevent wallbox from failsafe mode
      */
     sendFailsafeHeartbeat() {
-        // 'ena' with the current state of the wallbox resets the failsafe timer without changing anything
-        this.sendUdpDatagram(`ena ${this.getStateDefaultFalse(this.stateWallboxEnabled) ? 1 : 0}`, true);
-        this.log.debug('failsafe heartbeat sent');
+        failsafe.sendFailsafeHeartbeat(this);
     }
     /**
      * Requests data report with ID 1 from charging station (containing permanent values from charging station)
      */
     requestDeviceDataReport() {
-        const newDate = new Date();
-        if (
-            this.lastDeviceData == null ||
-            newDate.getTime() - this.lastDeviceData.getTime() >= this.intervalDeviceDataUpdate
-        ) {
-            this.sendUdpDatagram('report 1');
-            this.loadChargingSessionsFromWallbox();
-            this.lastDeviceData = newDate;
-        }
+        udp.requestDeviceDataReport(this);
     }
 
     /**
      * Requests data report with ID 2 from charging station (containing general data of charging session)
      */
     requestCurrentChargingSessionDataReport() {
-        this.sendUdpDatagram('report 2');
+        udp.requestCurrentChargingSessionDataReport(this);
     }
 
     /**
      * Requests data report with ID 3 from charging station (containing voltage, amperage and power of charging session)
      */
     requestCurrentChargingValuesDataReport() {
-        this.sendUdpDatagram('report 3');
+        udp.requestCurrentChargingValuesDataReport(this);
     }
 
     /**
      * Requests data report with ID 100 from charging station (containing data from last charging session)
      */
     requestLastChargingSessionDataReport() {
-        this.sendUdpDatagram('report 100');
+        udp.requestLastChargingSessionDataReport(this);
     }
 
     /**
      * Requests all three data reports from charging station
      */
     requestChargingDataReport() {
-        this.requestCurrentChargingSessionDataReport();
-        this.requestCurrentChargingValuesDataReport();
-        this.requestLastChargingSessionDataReport();
+        udp.requestChargingDataReport(this);
     }
 
     loadChargingSessionsFromWallbox() {
-        if (this.loadChargingSessions) {
-            for (let i = 101; i <= 130; i++) {
-                this.sendUdpDatagram(`report ${i}`);
-            }
-        }
+        udp.loadChargingSessionsFromWallbox(this);
     }
 
     async updateState(stateData, value) {
@@ -2768,42 +2423,11 @@ class Kecontact extends utils.Adapter {
     }
 
     sendUdpDatagram(message, highPriority) {
-        if (highPriority) {
-            this.sendQueue.unshift(message);
-        } else {
-            this.sendQueue.push(message);
-        }
-        if (!this.sendDelayTimer) {
-            this.sendNextQueueDatagram();
-            this.sendDelayTimer = this.setInterval(this.sendNextQueueDatagram.bind(this), 300);
-        }
+        udp.sendUdpDatagram(this, message, highPriority);
     }
 
     sendNextQueueDatagram() {
-        if (this.sendQueue.length === 0) {
-            if (this.sendDelayTimer) {
-                clearInterval(this.sendDelayTimer);
-                this.sendDelayTimer = undefined;
-            }
-            return;
-        }
-        const message = this.sendQueue.shift();
-        if (this.txSocket) {
-            try {
-                this.txSocket.send(message, 0, message.length, this.DEFAULT_UDP_PORT, this.config.host, err => {
-                    // 2nd parameter 'bytes' not needed, therefore only 'err' coded
-                    if (err) {
-                        this.log.warn(`UDP send error for ${this.config.host}:${this.DEFAULT_UDP_PORT}: ${err}`);
-                        return;
-                    }
-                    this.log.debug(`Sent "${message}" to ${this.config.host}:${this.DEFAULT_UDP_PORT}`);
-                });
-            } catch (e) {
-                if (this.log) {
-                    this.log.error(`Error sending message "${message}": ${e}`);
-                }
-            }
-        }
+        udp.sendNextQueueDatagram(this);
     }
 
     qualifyStateId(id) {
@@ -2872,210 +2496,31 @@ class Kecontact extends utils.Adapter {
     }
 
     async checkFirmware() {
-        if (this.getWallboxModel() == this.MODEL_P30) {
-            try {
-                const response = await axios.get(this.firmwareUrl);
-                this.processFirmwarePage(response.status, response.data);
-            } catch (e) {
-                this.log.warn(`Error requesting firmware url ${this.firmwareUrl}e: ${e}`);
-            }
-        }
-        return;
+        return firmware.checkFirmware(this);
     }
 
     sendWallboxWarning(message) {
-        if (!this.wallboxWarningSent) {
-            this.log.warn(message);
-            this.wallboxWarningSent = true;
-        }
+        firmware.sendWallboxWarning(this, message);
     }
 
     getWallboxModel() {
-        const type = this.getStateInternal(this.stateProduct);
-        if (typeof type !== 'string') {
-            return -1;
-        }
-        if (type.startsWith('KC-P20')) {
-            return this.MODEL_P20;
-        }
-        if (type.startsWith('KC-P30') && type.slice(15, 16) == '-') {
-            return this.MODEL_P30;
-        }
-        if (type.startsWith('BMW-10') && type.slice(15, 16) == '-') {
-            return this.MODEL_BMW;
-        }
-        return 0;
+        return firmware.getWallboxModel(this);
     }
 
     getWallboxType() {
-        const type = this.getStateInternal(this.stateProduct);
-        switch (this.getWallboxModel()) {
-            case -1:
-                return 0;
-            case this.MODEL_P20:
-                switch (type.slice(13, 14)) {
-                    case '0':
-                        return this.TYPE_E_SERIES;
-                    case '1':
-                        this.sendWallboxWarning('KeContact P20 b-series will not be supported!');
-                        return this.TYPE_B_SERIES;
-                    case '2': // c-series
-                    case '3': // c-series + PLC (only P20)
-                    case 'A': // c-series + WLAN
-                    case 'K': // Dienstwagen-Wallbox / Company Car Wall Box MID / Art.no. 126 389
-                        return this.TYPE_C_SERIES;
-                    case 'B': // x-series
-                    case 'C': // x-series + GSM
-                    case 'D': // x-series + GSM + PLC
-                        return this.TYPE_X_SERIES;
-                }
-                break;
-            case this.MODEL_P30:
-                if (type.endsWith('-DE')) {
-                    // KEBA says there's only one ID: KC-P30-EC220112-000-DE
-                    this.sendWallboxWarning(
-                        'Keba KeContact P30 Deutschland-Edition detected. Regulation may be inaccurate.',
-                    );
-                    return this.TYPE_D_EDITION;
-                }
-            // fall through
-            case this.MODEL_BMW:
-                switch (type.slice(13, 14)) {
-                    case '0':
-                        return this.TYPE_E_SERIES;
-                    case '1':
-                        this.sendWallboxWarning('KeContact P30 b-series will not be supported!');
-                        return this.TYPE_B_SERIES;
-                    case '2':
-                        return this.TYPE_C_SERIES;
-                    case '3':
-                        this.sendWallboxWarning('KeContact P30 a-series will not be supported!');
-                        return this.TYPE_A_SERIES;
-                    case 'B': // x-series WLAN
-                    case 'C': // x-series WLAN + 3G
-                    case 'E': // x-series WLAN + 4G
-                    case 'G': // x-series 3G
-                    case 'H': // x-series 4G
-                    case 'U': // KC-P30-EC2204U2-M0R-CC (Company Car Wall Box MID     - GREEN EDITION),
-                        //       KC-P30-EC2204U2-E00-PV (Photovoltaic Wallbox Cable   - PV-Edition),
-                        //       KC-P30-ES2400U2-E00-PV (Photovoltaic WallBox Shutter - PV-Edition)
-                        return this.TYPE_X_SERIES;
-                }
-                break;
-            default:
-        }
-        if (!this.wallboxUnknownSent) {
-            this.sendSentryMessage(`unknown wallbox type ${type}`);
-            this.wallboxUnknownSent = true;
-        }
-        return 0;
+        return firmware.getWallboxType(this);
     }
 
     sendSentryMessage(msg) {
-        this.log.error(msg);
-        if (this.supportsFeature && this.supportsFeature('PLUGINS')) {
-            const sentryInstance = this.getPluginInstance('sentry');
-            if (sentryInstance) {
-                sentryInstance.getSentryObject().captureException(msg);
-            }
-        }
+        firmware.sendSentryMessage(this, msg);
     }
 
     getFirmwareRegEx() {
-        switch (this.getWallboxModel()) {
-            case -1:
-                return 0;
-            case this.MODEL_P30:
-                switch (this.getWallboxType()) {
-                    case this.TYPE_C_SERIES:
-                    case this.TYPE_D_EDITION:
-                        return this.regexP30cSeries;
-                    case this.TYPE_X_SERIES:
-                        return this.regexP30xSeries;
-                    default:
-                        return null;
-                }
-            case this.MODEL_P20: // as mail of Keba on 06th august 2021 there will be no forther firmware updates
-            case this.MODEL_BMW:
-            default:
-                return null;
-        }
+        return firmware.getFirmwareRegEx(this);
     }
 
     processFirmwarePage(statusCode, body) {
-        const prefix = 'Keba firmware check: ';
-        if (statusCode != 200) {
-            this.log.warn(`Firmware page could not be loaded (${statusCode})`);
-        } else if (body) {
-            const regexPattern = this.getFirmwareRegEx();
-            if (!regexPattern || regexPattern == null) {
-                return;
-            }
-            regexPattern.lastIndex = 0;
-            let match;
-            let found = false;
-            let firmwareVersion = null;
-            while ((match = regexPattern.exec(body)) !== null) {
-                found = true;
-                const element = match[1];
-                this.log.debug(`${prefix}section found, examing ${element} ...`);
-                if (element == null || element.length == 0) {
-                    this.log.warn(`${prefix}empty section found`);
-                } else {
-                    this.regexFirmware.lastIndex = 0;
-                    const versionMatch = this.regexFirmware.exec(element);
-                    if (versionMatch) {
-                        if (versionMatch[1].length > 0) {
-                            this.log.debug(`${prefix}found firmware ${versionMatch[1]}`);
-                            if (firmwareVersion == null || firmwareVersion < versionMatch[1]) {
-                                firmwareVersion = versionMatch[1];
-                            }
-                        } else {
-                            this.log.warn(`${prefix}empty firmware found in ${element}`);
-                        }
-                    } else {
-                        this.log.warn(`${prefix}no firmware found in ${element}`);
-                    }
-                }
-            }
-            if (found == false) {
-                this.log.warn(`${prefix}no section found`);
-                this.log.debug(body);
-                return false;
-            }
-            this.setStateAck(this.stateFirmwareAvailable, firmwareVersion);
-            const lastFirmwareNotified = this.getStateInternal(this.stateFirmwareNotification);
-            if (lastFirmwareNotified !== firmwareVersion) {
-                if (lastFirmwareNotified && lastFirmwareNotified != '') {
-                    const text = I18n.translate('newFirmware', firmwareVersion);
-                    this.registerNotification('kecontact', 'update', `${text}`);
-                }
-                this.setStateAck(this.stateFirmwareNotification, firmwareVersion);
-            }
-            if (this.getWallboxType() !== this.TYPE_X_SERIES) {
-                let currFirmware = this.getStateInternal(this.stateFirmware);
-                this.regexCurrFirmware.lastIndex = 0;
-                const currFirmwareList = this.regexCurrFirmware.exec(currFirmware);
-                if (currFirmwareList) {
-                    currFirmware = `${currFirmwareList[1]}`;
-                } else {
-                    this.log.error(`${prefix}current firmare unknown: ${currFirmware}`);
-                    currFirmware = 'unknown';
-                }
-
-                // Update check only for c-/e-Series, x-Series texts not comaptible
-                if (firmwareVersion != null && firmwareVersion == currFirmware) {
-                    this.log.info(`${prefix}latest firmware installed`);
-                } else {
-                    this.log.warn(
-                        `${prefix}current firmware ${currFirmware}, <a href="${this.firmwareUrl}">new firmware ${firmwareVersion} available</a>`,
-                    );
-                }
-            }
-        } else {
-            this.log.warn(`${prefix}empty page, status code ${statusCode}`);
-        }
-        return true;
+        return firmware.processFirmwarePage(this, statusCode, body);
     }
 
     createHistory() {

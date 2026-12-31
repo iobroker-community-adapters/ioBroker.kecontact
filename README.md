@@ -174,7 +174,7 @@ KeConnect is a registered trademark of KEBA AG.
 
 ## License
 
-Copyright (c) 2026 iobroker-community-adapters <iobroker-community-adapters@gmx.de>  
+Copyright (c) 2026-2027 iobroker-community-adapters <iobroker-community-adapters@gmx.de>  
 
                                  Apache License
                            Version 2.0, January 2004

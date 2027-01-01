@@ -133,6 +133,7 @@ A german description of how the adapter works can be found [here](kecontact.md)
 * (GermanBluefox) failsafe mode: do not re-enable wallbox after it was stopped by the adapter itself [[#659](https://github.com/iobroker-community-adapters/ioBroker.kecontact/issues/659)]
 * (GermanBluefox) (Bug) automatic.maxGridPower now also activates grid power limitation if maxPower in settings is 0 (#657)
 * (GermanBluefox) repeat stop of charging (up to 5 times) if the wallbox is still charging although it was already disabled (#662)
+* (Exc3pt10n) fix logic errors: `automatic.addPower` is now always reset to the configured value on adapter start (including 0), so values set manually or by script are no longer kept across restarts; invalid values in `getStateAsDate()` now return `null` instead of crashing; numeric report IDs no longer terminate the adapter; warning for unexpected 1p/3p switch values is only logged once per value (#674)
 
 ### 3.9.0 (2026-11-03)
 * (copilot) Adapter requires node.js >= 22.19.0 now

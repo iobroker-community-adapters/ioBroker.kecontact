@@ -121,6 +121,9 @@ class Kecontact extends utils.Adapter {
     stateFor1p3pAck = false; // Is state acknowledged?
     stepFor1p3pSwitching = 0; // 0 = nothing to switch, 1 = stop charging, 2 = switch phases, 3 = acknowledge switching, -1 = temporarily disabled
     retries1p3pSwitching = 0;
+    // eslint-disable-next-line jsdoc/check-tag-names
+    /** @type {string | undefined} */
+    lastInvalid1p3pSwitchValue = undefined; // last unexpected value of the 1p/3p switch state that was warned about
     valueFor1p3pSwitching = null; // value for switch
     batteryStrategy = 0; // default = don't care for a battery storage
     voltage = 230; // calculate with european standard voltage of 230V
@@ -1014,9 +1017,9 @@ class Kecontact extends utils.Adapter {
             } else {
                 this.minAmperage = this.getNumber(this.config.minAmperage);
             }
-            if (this.config.addPower !== 0) {
-                this.setStateAck(this.stateAddPower, this.getNumber(this.config.addPower));
-            }
+            // always write the configured value, so a removed addPower does not stay
+            // effective through the previously stored value of the dynamic state
+            this.setStateAck(this.stateAddPower, this.getNumber(this.config.addPower));
             if (this.config.underusage !== 0) {
                 this.underusage = this.getNumber(this.config.underusage);
             }
@@ -1291,17 +1294,20 @@ class Kecontact extends utils.Adapter {
     }
 
     async handleJsonMessage(message) {
+        // the wallbox sends the ID as string, but a numeric ID must not crash the adapter
+        const reportId = message.ID == null ? NaN : Number(message.ID);
+        const reportIdString = String(message.ID);
         // message auf ID Kennung für Session History prüfen
-        if (message.ID >= 100 && message.ID <= 130) {
-            this.log.debug(`History ID received: ${message.ID.substr(1)}`);
-            const sessionid = message.ID.substr(1);
+        if (reportId >= 100 && reportId <= 130) {
+            this.log.debug(`History ID received: ${reportIdString.slice(1)}`);
+            const sessionid = reportIdString.slice(1);
             if (this.loadChargingSessions) {
                 this.updateState(this.states[`${sessionid}_json`], JSON.stringify([message]));
             }
             for (const key in message) {
                 if (this.states[`${sessionid}_${key}`] || this.loadChargingSessions === false) {
                     try {
-                        if (message.ID == 100) {
+                        if (reportId == 100) {
                             // process some values of current charging session
                             switch (key) {
                                 case 'Session ID':
@@ -1344,11 +1350,11 @@ class Kecontact extends utils.Adapter {
                     this.log.warn(`Unknown value received: ${key}=${message[key]}`);
                 }
             }
-            if (message.ID == 2) {
+            if (reportId == 2) {
                 // Check failsafe settings of wallbox after processing 'report 2'
                 this.checkFailsafe();
             }
-            if (message.ID == 3) {
+            if (reportId == 3) {
                 // Do calculation after processing 'report 3'
                 this.checkWallboxPower();
             }
@@ -2016,12 +2022,19 @@ class Kecontact extends utils.Adapter {
             currentSwitch = this.getStateInternal(this.stateFor1p3pCharging);
         }
         if (currentSwitch === this.valueFor1pCharging) {
+            this.lastInvalid1p3pSwitchValue = undefined;
             return true;
         }
         if (currentSwitch === this.valueFor3pCharging) {
+            this.lastInvalid1p3pSwitchValue = undefined;
             return false;
         }
-        this.log.warn(`Invalid value for 1p3p switch: ${currentSwitch} (type ${typeof currentSwitch})`);
+        // warn only once per unexpected value instead of on every calculation cycle
+        const invalidKey = `${typeof currentSwitch}:${String(currentSwitch)}`;
+        if (this.lastInvalid1p3pSwitchValue !== invalidKey) {
+            this.lastInvalid1p3pSwitchValue = invalidKey;
+            this.log.warn(`Invalid value for 1p3p switch: ${currentSwitch} (type ${typeof currentSwitch})`);
+        }
         return false;
     }
 
@@ -2969,12 +2982,13 @@ class Kecontact extends utils.Adapter {
     }
 
     getStateAsDate(id) {
-        let result = this.getStateInternal(id);
-        // state comes as timestamp string => to be converted to date object
-        if (result != null && result != '') {
-            result = new Date(result);
+        const result = this.getStateInternal(id);
+        // state comes as timestamp string (or number) => to be converted to date object
+        if (result == null || result === '' || result === 0 || typeof result === 'boolean') {
+            return null;
         }
-        return result;
+        const date = new Date(result);
+        return Number.isNaN(date.getTime()) ? null : date;
     }
 
     getBoolean(value) {

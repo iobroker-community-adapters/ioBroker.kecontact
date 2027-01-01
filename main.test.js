@@ -867,3 +867,102 @@ describe('failsafe mode for §14a EnWG', () => {
         });
     });
 });
+
+describe('configuration and robustness', () => {
+    describe('configured addPower', () => {
+        it('overwrites a stored automatic.addPower when the config value is 0', () => {
+            const adapter = createAdapter();
+            adapter.config = { stateSurplus: 'foreign.surplus', addPower: 0 };
+            adapter.getForeignState = (id, callback) => callback(null, { val: 0, ack: true });
+            adapter.subscribeForeignStates = () => {};
+            adapter.setStateInternal(adapter.stateAddPower, -1000);
+
+            adapter.checkConfig();
+
+            expect(adapter.getStateInternal(adapter.stateAddPower)).to.equal(0);
+        });
+
+        it('writes the configured addPower to the state', () => {
+            const adapter = createAdapter();
+            adapter.config = { stateSurplus: 'foreign.surplus', addPower: 500 };
+            adapter.getForeignState = (id, callback) => callback(null, { val: 0, ack: true });
+            adapter.subscribeForeignStates = () => {};
+            adapter.setStateInternal(adapter.stateAddPower, -1000);
+
+            adapter.checkConfig();
+
+            expect(adapter.getStateInternal(adapter.stateAddPower)).to.equal(500);
+        });
+    });
+
+    describe('getStateAsDate', () => {
+        it('returns null instead of 0, false or an invalid date', () => {
+            const adapter = createAdapter();
+            for (const value of [0, false, '', '   ', null, undefined, 'not a date']) {
+                adapter.setStateInternal(adapter.stateChargeTimestamp, value);
+                expect(adapter.getStateAsDate(adapter.stateChargeTimestamp), `value ${String(value)}`).to.equal(null);
+            }
+        });
+
+        it('returns a Date for a valid timestamp', () => {
+            const adapter = createAdapter();
+            adapter.setStateInternal(adapter.stateChargeTimestamp, '2026-01-02T03:04:05.000Z');
+
+            const result = adapter.getStateAsDate(adapter.stateChargeTimestamp);
+
+            expect(result).to.be.instanceOf(Date);
+            expect(result.toISOString()).to.equal('2026-01-02T03:04:05.000Z');
+        });
+    });
+
+    describe('wallbox reports with numeric ID', () => {
+        it('processes a history report with numeric ID instead of crashing', async () => {
+            const adapter = createAdapter();
+
+            await adapter.handleJsonMessage({ ID: 100, 'Session ID': 4711 });
+            await adapter.handleJsonMessage({ ID: 101, 'Session ID': 4712 });
+
+            expect(adapter.getStateInternal(adapter.stateSessionId)).to.equal(4711);
+        });
+
+        it('runs the calculation for report 3 with numeric ID', async () => {
+            const adapter = createAdapter();
+            let calculations = 0;
+            adapter.checkWallboxPower = () => calculations++;
+
+            await adapter.handleJsonMessage({ ID: 3, U1: 230 });
+            await adapter.handleJsonMessage({ ID: '3', U1: 230 });
+
+            expect(calculations).to.equal(2);
+        });
+    });
+
+    describe('isReducedChargingBecause1p3p', () => {
+        it('warns only once per unexpected switch value', () => {
+            const adapter = createAdapter();
+            adapter.config = {};
+            adapter.stateFor1p3pCharging = 'foreign.switch';
+            adapter.valueFor1pCharging = false;
+            adapter.valueFor3pCharging = true;
+            const warns = [];
+            adapter.log.warn = message => warns.push(message);
+            adapter.setStateInternal('foreign.switch', null);
+
+            for (let i = 0; i < 5; i++) {
+                expect(adapter.isReducedChargingBecause1p3p()).to.equal(false);
+            }
+            expect(warns.length).to.equal(1);
+
+            adapter.setStateInternal('foreign.switch', 'bogus');
+            adapter.isReducedChargingBecause1p3p();
+            adapter.isReducedChargingBecause1p3p();
+            expect(warns.length).to.equal(2);
+
+            adapter.setStateInternal('foreign.switch', true);
+            expect(adapter.isReducedChargingBecause1p3p()).to.equal(false);
+            adapter.setStateInternal('foreign.switch', 'bogus');
+            adapter.isReducedChargingBecause1p3p();
+            expect(warns.length).to.equal(3);
+        });
+    });
+});

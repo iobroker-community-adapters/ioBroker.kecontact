@@ -9,23 +9,27 @@
 const utils = require('@iobroker/adapter-core');
 
 // Load your modules here, e.g.:
-const dgram = require('node:dgram');
 const dns = require('node:dns/promises');
-const axios = require('axios');
 const I18n = require('@iobroker/adapter-core').I18n;
+const helpers = require('./lib/helpers');
+const charging = require('./lib/charging');
+const energy = require('./lib/energy');
+const firmware = require('./lib/firmware');
+const failsafe = require('./lib/failsafe');
+const udp = require('./lib/udp');
 
 class Kecontact extends utils.Adapter {
     DEFAULT_UDP_PORT = 7090;
     BROADCAST_UDP_PORT = 7092;
 
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     txSocket = null;
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     rxSocketReports = null;
     // eslint-disable-next-line jsdoc/check-tag-names
-    /** @type {dgram.Socket | null} */
+    /** @type {import('node:dgram').Socket | null} */
     rxSocketBroadcast = null;
     // eslint-disable-next-line jsdoc/check-tag-names
     /** @type {Set<string>} */
@@ -34,7 +38,7 @@ class Kecontact extends utils.Adapter {
     /** @type {ioBroker.Interval | undefined} */
     sendDelayTimer = undefined;
 
-    states = {}; // contains all actual state values
+    states = {}; // maps udpKey to the state object of the wallbox reports
     stateChangeListeners = {};
     currentStateValues = {}; // contains all actual state values
     sendQueue = [];
@@ -251,101 +255,65 @@ class Kecontact extends utils.Adapter {
 
         // The adapters config (in the instance object everything under the attribute "native") is accessible via
         // this.config:
-        this.log.debug(`config host: ${this.config.host}`);
-        this.log.debug(`config passiveMode: ${this.config.passiveMode}`);
-        this.log.debug(`config pollInterval: ${this.config.pollInterval}`);
-        this.log.debug(`config loadChargingSessions: ${this.config.loadChargingSessions}`);
-        this.log.debug(`config lessInfoLogs: ${this.config.lessInfoLogs}`);
-        this.log.debug(`config useX1forAutomatic: ${this.config.useX1forAutomatic}`);
-        this.log.debug(`config authChargingTime: ${this.config.authChargingTime}`);
-        this.log.debug(`config stateRegard: ${this.config.stateRegard}`);
-        this.log.debug(`config stateSurplus: ${this.config.stateSurplus}`);
-        this.log.debug(`config stateBatteryCharging: ${this.config.stateBatteryCharging}`);
-        this.log.debug(`config stateBatteryDischarging: ${this.config.stateBatteryDischarging}`);
-        this.log.debug(`config stateBatterySoC: ${this.config.stateBatterySoC}`);
-        this.log.debug(`config batteryPower: ${this.config.batteryPower}`);
-        this.log.debug(`config batteryChargePower: ${this.config.batteryChargePower}`);
-        this.log.debug(`config batteryMinSoC: ${this.config.batteryMinSoC}`);
-        this.log.debug(`config batteryLimitSoC: ${this.config.batteryLimitSoC}`);
-        this.log.debug(`config batteryStorageStrategy: ${this.config.batteryStorageStrategy}`);
-        this.log.debug(`config statesIncludeWallbox: ${this.config.statesIncludeWallbox}`);
-        this.log.debug(`config.state1p3pSwitch: ${this.config.state1p3pSwitch}`);
-        this.log.debug(`config.1p3pViax2: ${this.config['1p3pViaX2']}`);
-        this.log.debug(
-            `config.1p3pSwitchIsNO: ${this.config['1p3pSwitchIsNO']}, 1p = ${this.valueFor1pCharging}, 3p = ${
-                this.valueFor3pCharging
-            }, off = ${this.valueFor1p3pOff}`,
+        const configLogEntries = [
+            ['host', this.config.host],
+            ['passiveMode', this.config.passiveMode],
+            ['pollInterval', this.config.pollInterval],
+            ['loadChargingSessions', this.config.loadChargingSessions],
+            ['lessInfoLogs', this.config.lessInfoLogs],
+            ['useX1forAutomatic', this.config.useX1forAutomatic],
+            ['authChargingTime', this.config.authChargingTime],
+            ['stateRegard', this.config.stateRegard],
+            ['stateSurplus', this.config.stateSurplus],
+            ['stateBatteryCharging', this.config.stateBatteryCharging],
+            ['stateBatteryDischarging', this.config.stateBatteryDischarging],
+            ['stateBatterySoC', this.config.stateBatterySoC],
+            ['batteryPower', this.config.batteryPower],
+            ['batteryChargePower', this.config.batteryChargePower],
+            ['batteryMinSoC', this.config.batteryMinSoC],
+            ['batteryLimitSoC', this.config.batteryLimitSoC],
+            ['batteryStorageStrategy', this.config.batteryStorageStrategy],
+            ['statesIncludeWallbox', this.config.statesIncludeWallbox],
+            ['state1p3pSwitch', this.config.state1p3pSwitch, '.'],
+            ['1p3pViax2', this.config['1p3pViaX2'], '.'],
+            [
+                '1p3pSwitchIsNO',
+                `${this.config['1p3pSwitchIsNO']}, 1p = ${this.valueFor1pCharging}, 3p = ${this.valueFor3pCharging}, off = ${this.valueFor1p3pOff}`,
+                '.',
+            ],
+            ['minAmperage', this.config.minAmperage],
+            ['addPower', this.config.addPower],
+            ['delta', this.config.delta],
+            ['underusage', this.config.underusage],
+            ['minTime', this.config.minTime],
+            ['regardTime', this.config.regardTime],
+            ['stateEnWG', this.config.stateEnWG],
+            ['dynamicEnWG', this.config.dynamicEnWG],
+            ['failsafeEnWG', this.config.failsafeEnWG],
+            ['maxPower', this.config.maxPower],
+            ['stateEnergyMeter1', this.config.stateEnergyMeter1],
+            ['stateEnergyMeter2', this.config.stateEnergyMeter2],
+            ['stateEnergyMeter3', this.config.stateEnergyMeter3],
+            ['wallboxNotIncluded', this.config.wallboxNotIncluded],
+            ['maxAmperage', this.config.maxAmperage],
+            ['stateAmperagePhase1', this.config.stateAmperagePhase1],
+            ['stateAmperagePhase2', this.config.stateAmperagePhase2],
+            ['stateAmperagePhase3', this.config.stateAmperagePhase3],
+            ['amperageUnit', `${this.config.amperageUnit} => factor is ${this.getAmperageFactor()}`],
+        ];
+        configLogEntries.forEach(([name, value, separator = ' ']) =>
+            this.log.debug(`config${separator}${name}: ${value}`),
         );
-        this.log.debug(`config minAmperage: ${this.config.minAmperage}`);
-        this.log.debug(`config addPower: ${this.config.addPower}`);
-        this.log.debug(`config delta: ${this.config.delta}`);
-        this.log.debug(`config underusage: ${this.config.underusage}`);
-        this.log.debug(`config minTime: ${this.config.minTime}`);
-        this.log.debug(`config regardTime: ${this.config.regardTime}`);
-        this.log.debug(`config stateEnWG: ${this.config.stateEnWG}`);
-        this.log.debug(`config dynamicEnWG: ${this.config.dynamicEnWG}`);
-        this.log.debug(`config failsafeEnWG: ${this.config.failsafeEnWG}`);
-        this.log.debug(`config maxPower: ${this.config.maxPower}`);
-        this.log.debug(`config stateEnergyMeter1: ${this.config.stateEnergyMeter1}`);
-        this.log.debug(`config stateEnergyMeter2: ${this.config.stateEnergyMeter2}`);
-        this.log.debug(`config stateEnergyMeter3: ${this.config.stateEnergyMeter3}`);
-        this.log.debug(`config wallboxNotIncluded: ${this.config.wallboxNotIncluded}`);
-        this.log.debug(`config maxAmperage: ${this.config.maxAmperage}`);
-        this.log.debug(`config stateAmperagePhase1: ${this.config.stateAmperagePhase1}`);
-        this.log.debug(`config stateAmperagePhase2: ${this.config.stateAmperagePhase2}`);
-        this.log.debug(`config stateAmperagePhase3: ${this.config.stateAmperagePhase3}`);
-        this.log.debug(`config amperageUnit: ${this.config.amperageUnit} => factor is ${this.getAmperageFactor()}`);
-
-        /*
-        For every state in the system there has to be also an object of type state
-        Here a simple template for a boolean variable named "testVariable"
-        Because every adapter instance uses its own unique namespace variable names can't collide with other adapters variables
-        */
-        /* await this.setObjectNotExistsAsync("testVariable", {
-            type: "state",
-            common: {
-                name: "testVariable",
-                type: "boolean",
-                role: "indicator",
-                read: true,
-                write: true,
-            },
-            native: {},
-        }); */
-
-        // In order to get state updates, you need to subscribe to them. The following line adds a subscription for our variable we have created above.
-        //this.subscribeStates("testVariable");
-        // You can also add a subscription for multiple states. The following line watches all states starting with "lights."
-        // this.subscribeStates('lights.*');
-        // Or, if you really must, you can also watch all states. Don't do this if you don't need to. Otherwise this will cause a lot of unnecessary load on the system:
-        // this.subscribeStates('*');
-
-        /*
-            setState examples
-            you will notice that each setState will cause the stateChange event to fire (because of above subscribeStates cmd)
-        */
-        // the variable testVariable is set to true as command (ack=false)
-        //await this.setStateAsync("testVariable", true);
-
-        // same thing, but the value is flagged "ack"
-        // ack should be always set to true if the value is received from or acknowledged from the target system
-        //await this.setStateAsync("testVariable", { val: true, ack: true });
-
-        // same thing, but the state is deleted after 30s (getState will return null afterwards)
-        //await this.setStateAsync("testVariable", { val: true, ack: true, expire: 30 });
-
-        // examples for the checkPassword/checkGroup functions
-        /*let result = await this.checkPasswordAsync("admin", "iobroker");
-        this.log.info("check user admin pw iobroker: " + result);*/
-
-        /*result = await this.checkGroupAsync("admin", "admin");
-        this.log.info("check group user admin group admin: " + result);*/
 
         this.setupUdpCommunication();
 
-        //await adapter.setStateAsync('info.connection', true, true);  // too early to acknowledge ...
-
         this.initializeInternalStateValues();
+    }
+
+    unsubscribeForeignStateIfSpecified(stateValue) {
+        if (this.isForeignStateSpecified(stateValue)) {
+            this.unsubscribeForeignStates(stateValue);
+        }
     }
 
     /**
@@ -382,37 +350,18 @@ class Kecontact extends utils.Adapter {
                     this.rxSocketBroadcast = null;
                 }
 
-                if (this.isForeignStateSpecified(this.config.stateRegard)) {
-                    this.unsubscribeForeignStates(this.config.stateRegard);
-                }
-                if (this.isForeignStateSpecified(this.config.stateSurplus)) {
-                    this.unsubscribeForeignStates(this.config.stateSurplus);
-                }
-                if (this.isForeignStateSpecified(this.config.stateBatteryCharging)) {
-                    this.unsubscribeForeignStates(this.config.stateBatteryCharging);
-                }
-                if (this.isForeignStateSpecified(this.config.stateBatteryDischarging)) {
-                    this.unsubscribeForeignStates(this.config.stateBatteryDischarging);
-                }
-                if (this.isForeignStateSpecified(this.config.stateBatterySoC)) {
-                    this.unsubscribeForeignStates(this.config.stateBatterySoC);
-                }
-                if (this.isForeignStateSpecified(this.config.stateEnergyMeter1)) {
-                    this.unsubscribeForeignStates(this.config.stateEnergyMeter1);
-                }
-                if (this.isForeignStateSpecified(this.config.stateEnergyMeter2)) {
-                    this.unsubscribeForeignStates(this.config.stateEnergyMeter2);
-                }
-                if (this.isForeignStateSpecified(this.config.stateEnergyMeter3)) {
-                    this.unsubscribeForeignStates(this.config.stateEnergyMeter3);
-                }
-                if (this.isForeignStateSpecified(this.config.stateEnWG)) {
-                    this.unsubscribeForeignStates(this.config.stateEnWG);
-                }
-                const stateForVehicleSoC = this.getStateInternal(this.stateVehicleSoC);
-                if (this.isForeignStateSpecified(stateForVehicleSoC)) {
-                    this.unsubscribeForeignStates(stateForVehicleSoC);
-                }
+                [
+                    this.config.stateRegard,
+                    this.config.stateSurplus,
+                    this.config.stateBatteryCharging,
+                    this.config.stateBatteryDischarging,
+                    this.config.stateBatterySoC,
+                    this.config.stateEnergyMeter1,
+                    this.config.stateEnergyMeter2,
+                    this.config.stateEnergyMeter3,
+                    this.config.stateEnWG,
+                    this.getStateInternal(this.stateVehicleSoC),
+                ].forEach(stateValue => this.unsubscribeForeignStateIfSpecified(stateValue));
             } catch (e) {
                 if (this.log) {
                     // got an exception 'TypeError: Cannot read property 'warn' of undefined'
@@ -425,23 +374,6 @@ class Kecontact extends utils.Adapter {
             callback();
         }
     }
-
-    // If you need to react to object changes, uncomment the following block and the corresponding line in the constructor.
-    // You also need to subscribe to the objects with `this.subscribeObjects`, similar to `this.subscribeStates`.
-    // /**
-    //  * Is called if a subscribed object changes
-    //  * @param {string} id
-    //  * @param {ioBroker.Object | null | undefined} obj
-    //  */
-    // onObjectChange(id, obj) {
-    //     if (obj) {
-    //         // The object was changed
-    //         this.log.info(`object ${id} changed: ${JSON.stringify(obj)}`);
-    //     } else {
-    //         // The object was deleted
-    //         this.log.info(`object ${id} deleted`);
-    //     }
-    // }
 
     /**
      * Is called if a subscribed state changes
@@ -664,43 +596,16 @@ class Kecontact extends utils.Adapter {
         }
     }
 
+    /**
+     * @param {{ port: number, bindAddress?: string, multicastLoopback?: boolean, onMessage: (message: any, remote: any) => void, errorLabel: string, listeningLabel: string, isStillActive: () => boolean, onClose?: () => void }} options socket configuration
+     * @returns {import('dgram').Socket} the created UDP socket
+     */
+    createRxSocket(options) {
+        return udp.createRxSocket(this, options);
+    }
+
     setupUdpCommunication() {
-        this.txSocket = dgram.createSocket('udp4');
-
-        this.rxSocketReports = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-        this.rxSocketReports.on('error', err => {
-            this.log.error(`RxSocketReports error: ${err.message}\n${err.stack}`);
-            if (this.rxSocketReports !== null) {
-                this.rxSocketReports.close();
-            }
-        });
-        this.rxSocketReports.on('listening', () => {
-            if (this.rxSocketReports !== null) {
-                this.rxSocketReports.setBroadcast(true);
-                const address = this.rxSocketReports.address();
-                this.log.debug(`UDP server listening on ${address.address}:${address.port}`);
-            }
-        });
-        this.rxSocketReports.on('message', this.handleWallboxMessage.bind(this));
-        this.rxSocketReports.bind(this.DEFAULT_UDP_PORT, '0.0.0.0');
-
-        this.rxSocketBroadcast = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-        this.rxSocketBroadcast.on('error', err => {
-            if (this.rxSocketBroadcast !== null) {
-                this.log.error(`RxSocketBroadcast error: ${err.message}\n${err.stack}`);
-                this.rxSocketBroadcast.close();
-            }
-        });
-        this.rxSocketBroadcast.on('listening', () => {
-            if (this.rxSocketBroadcast !== null) {
-                this.rxSocketBroadcast.setBroadcast(true);
-                this.rxSocketBroadcast.setMulticastLoopback(true);
-                const address = this.rxSocketBroadcast.address();
-                this.log.debug(`UDP broadcast server listening on ${address.address}:${address.port}`);
-            }
-        });
-        this.rxSocketBroadcast.on('message', this.handleWallboxBroadcast.bind(this));
-        this.rxSocketBroadcast.bind(this.BROADCAST_UDP_PORT);
+        udp.setupUdpCommunication(this);
     }
 
     initializeInternalStateValues() {
@@ -752,33 +657,49 @@ class Kecontact extends utils.Adapter {
     }
 
     /**
+     * @param {string} stateName name of the state (without namespace)
+     * @param {(oldValue: any, newValue: any) => void} handler called with (oldValue, newValue) on state change
+     */
+    registerStateChangeListener(stateName, handler) {
+        this.stateChangeListeners[`${this.namespace}.${stateName}`] = handler;
+    }
+
+    // Listener for states that only need to be logged, no real action to do.
+    registerDebugOnlyListener(stateName) {
+        this.registerStateChangeListener(stateName, (_oldValue, newValue) => {
+            this.log.debug(`set ${stateName} to ${newValue}`);
+        });
+    }
+
+    // Listener that forwards a state change as a high-priority UDP command.
+    registerUdpCommandListener(stateName, buildCommand) {
+        this.registerStateChangeListener(stateName, (_oldValue, newValue) => {
+            this.sendUdpDatagram(buildCommand(newValue), true);
+        });
+    }
+
+    /**
      * Function is called at the end of main function and will add the subscribed functions
-     * of all the states of the dapter.
+     * of all the states of the adapter.
      */
     subscribeStatesAndStartWorking() {
         this.subscribeStates('*');
 
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxEnabled}`] = (_oldValue, newValue) => {
+        this.registerStateChangeListener(this.stateWallboxEnabled, (_oldValue, newValue) => {
             this.disabledByAdapter = !newValue;
             this.sendUdpDatagram(`ena ${newValue ? 1 : 0}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxCurrent}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`curr ${parseInt(newValue)}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxCurrentWithTimer}`] = (_oldValue, newValue) => {
+        });
+        this.registerUdpCommandListener(this.stateWallboxCurrent, newValue => `curr ${parseInt(newValue)}`);
+        this.registerStateChangeListener(this.stateWallboxCurrentWithTimer, (_oldValue, newValue) => {
             this.sendUdpDatagram(
                 `currtime ${parseInt(newValue)} ${this.getStateDefault0(this.stateTimeForCurrentChange)}`,
                 true,
             );
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateTimeForCurrentChange}`] = () => {
-            // parameters (oldValue, newValue) can be ommited if not needed
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxOutput}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`output ${newValue ? 1 : 0}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxDisplay}`] = (_oldValue, newValue) => {
+        });
+        // parameters (oldValue, newValue) can be omitted if not needed - no real action to do
+        this.registerStateChangeListener(this.stateTimeForCurrentChange, () => {});
+        this.registerUdpCommandListener(this.stateWallboxOutput, newValue => `output ${newValue ? 1 : 0}`);
+        this.registerStateChangeListener(this.stateWallboxDisplay, (_oldValue, newValue) => {
             if (newValue !== null) {
                 if (typeof newValue == 'string') {
                     this.sendUdpDatagram(`display 0 0 0 0 ${newValue.replace(/ /g, '$')}`, true);
@@ -786,100 +707,40 @@ class Kecontact extends utils.Adapter {
                     this.log.error(`invalid data to send to display: ${newValue}`);
                 }
             }
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateWallboxDisabled}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateWallboxDisabled} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.statePvAutomatic}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.statePvAutomatic} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateSetEnergy}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`setenergy ${parseInt(newValue) * 10}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateReport}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`report ${newValue}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateStart}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`start ${newValue}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateStop}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`stop ${newValue}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateSetDateTime}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`setdatetime ${newValue}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateUnlock}`] = () => {
+        });
+        this.registerDebugOnlyListener(this.stateWallboxDisabled);
+        this.registerDebugOnlyListener(this.statePvAutomatic);
+        this.registerUdpCommandListener(this.stateSetEnergy, newValue => `setenergy ${parseInt(newValue) * 10}`);
+        this.registerUdpCommandListener(this.stateReport, newValue => `report ${newValue}`);
+        this.registerUdpCommandListener(this.stateStart, newValue => `start ${newValue}`);
+        this.registerUdpCommandListener(this.stateStop, newValue => `stop ${newValue}`);
+        this.registerUdpCommandListener(this.stateSetDateTime, newValue => `setdatetime ${newValue}`);
+        this.registerStateChangeListener(this.stateUnlock, () => {
             this.sendUdpDatagram('unlock', true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateX2Source}`] = (_oldValue, newValue) => {
-            this.sendUdpDatagram(`x2src ${newValue}`, true);
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateX2Switch}`] = (_oldValue, newValue) => {
+        });
+        this.registerUdpCommandListener(this.stateX2Source, newValue => `x2src ${newValue}`);
+        this.registerStateChangeListener(this.stateX2Switch, (_oldValue, newValue) => {
             this.sendUdpDatagram(`x2 ${newValue}`, true);
             this.setStateAck(this.state1p3pSwTimestamp, new Date().toString());
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateAddPower}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateAddPower} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateManualPhases}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateManualPhases} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateLimitCurrent}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateLimitCurrent} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateLimitCurrent1p}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateLimitCurrent1p} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateMaxGridPower}`] = (oldValue, newValue) => {
+        });
+        this.registerDebugOnlyListener(this.stateAddPower);
+        this.registerDebugOnlyListener(this.stateManualPhases);
+        this.registerDebugOnlyListener(this.stateLimitCurrent);
+        this.registerDebugOnlyListener(this.stateLimitCurrent1p);
+        this.registerStateChangeListener(this.stateMaxGridPower, (oldValue, newValue) => {
             if (this.maxGridPowerActive !== true) {
                 this.log.info('maxGridPower limitation not in effect - value change with no effect');
                 return;
             }
-            let oldValuetext;
-            let newValueText;
-            if (oldValue == 0) {
-                if (this.config.maxPower > 0) {
-                    oldValuetext = `${this.config.maxPower} W (from config)`;
-                } else {
-                    oldValuetext = 'no limitation';
-                }
-            } else {
-                oldValuetext = `${oldValue} W`;
-            }
-            if (newValue == 0) {
-                if (this.config.maxPower > 0) {
-                    newValueText = `${this.config.maxPower} W (from config)`;
-                } else {
-                    newValueText = 'no limitation';
-                }
-            } else {
-                newValueText = `${newValue} W`;
-            }
-            this.log.info(`change of maximum grid power limitation from ${oldValuetext} to ${newValueText}`);
+            const oldValueText = helpers.describeMaxGridPowerValue(oldValue, this.config.maxPower);
+            const newValueText = helpers.describeMaxGridPowerValue(newValue, this.config.maxPower);
+            this.log.info(`change of maximum grid power limitation from ${oldValueText} to ${newValueText}`);
             this.forceUpdateOfCalculation();
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateManual1p3p}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateManual1p3p} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateBatteryStrategy}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateBatteryStrategy} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateMinimumSoCOfBatteryStorage}`] = (
-            _oldValue,
-            newValue,
-        ) => {
-            this.log.debug(`set ${this.stateMinimumSoCOfBatteryStorage} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateVehicleSoC}`] = (oldValue, newValue) => {
+        });
+        this.registerDebugOnlyListener(this.stateManual1p3p);
+        this.registerDebugOnlyListener(this.stateBatteryStrategy);
+        this.registerDebugOnlyListener(this.stateMinimumSoCOfBatteryStorage);
+        this.registerStateChangeListener(this.stateVehicleSoC, (oldValue, newValue) => {
             this.log.debug(`set ${this.stateVehicleSoC} to ${newValue}`);
             if (this.isForeignStateSpecified(oldValue)) {
                 this.unsubscribeForeignStates(oldValue);
@@ -887,19 +748,10 @@ class Kecontact extends utils.Adapter {
             if (this.isForeignStateSpecified(newValue)) {
                 this.addForeignState(newValue);
             }
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateTargetSoC}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateTargetSoC} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateResetTargetSoC}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateResetTargetSoC} to ${newValue}`);
-            // no real action to do
-        };
-        this.stateChangeListeners[`${this.namespace}.${this.stateMaxSoC}`] = (_oldValue, newValue) => {
-            this.log.debug(`set ${this.stateMaxSoC} to ${newValue}`);
-            // no real action to do
-        };
+        });
+        this.registerDebugOnlyListener(this.stateTargetSoC);
+        this.registerDebugOnlyListener(this.stateResetTargetSoC);
+        this.registerDebugOnlyListener(this.stateMaxSoC);
 
         //sendUdpDatagram('i');   only needed for discovery
         this.requestReports();
@@ -921,13 +773,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if the state is specified.
      */
     isForeignStateSpecified(stateValue) {
-        return (
-            stateValue &&
-            stateValue !== null &&
-            typeof stateValue == 'string' &&
-            stateValue !== '' &&
-            stateValue !== '[object Object]'
-        );
+        return helpers.isForeignStateSpecified(stateValue);
     }
 
     /**
@@ -955,7 +801,12 @@ class Kecontact extends utils.Adapter {
      */
     checkConfig() {
         let everythingFine = true;
-        if ([...this.hostAddresses].some(address => address === '0.0.0.0' || address.startsWith('127.'))) {
+        // Adds a foreign state and folds the result into everythingFine.
+        // The state is always added first, even if an earlier check already failed.
+        const addForeignStateAndTrack = stateName => {
+            everythingFine = this.addForeignStateFromConfig(stateName) && everythingFine;
+        };
+        if ([...this.hostAddresses].some(address => helpers.isUnusableHostAddress(address))) {
             this.log.warn(`Can't start adapter for invalid IP address: ${this.config.host}`);
             everythingFine = false;
         }
@@ -978,17 +829,17 @@ class Kecontact extends utils.Adapter {
         }
         if (this.isForeignStateSpecified(this.config.stateRegard)) {
             this.photovoltaicsActive = true;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateRegard) && everythingFine;
+            addForeignStateAndTrack(this.config.stateRegard);
         }
         if (this.isForeignStateSpecified(this.config.stateSurplus)) {
             this.photovoltaicsActive = true;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateSurplus) && everythingFine;
+            addForeignStateAndTrack(this.config.stateSurplus);
         }
         if (this.photovoltaicsActive) {
             everythingFine = this.init1p3pSwitching(this.config.state1p3pSwitch) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateBatteryCharging) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateBatteryDischarging) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateBatterySoC) && everythingFine;
+            addForeignStateAndTrack(this.config.stateBatteryCharging);
+            addForeignStateAndTrack(this.config.stateBatteryDischarging);
+            addForeignStateAndTrack(this.config.stateBatterySoC);
             if (
                 this.isForeignStateSpecified(this.config.stateBatteryCharging) ||
                 this.isForeignStateSpecified(this.config.stateBatteryDischarging) ||
@@ -1046,23 +897,11 @@ class Kecontact extends utils.Adapter {
                 everythingFine = false;
                 this.log.error('both, state for 1p/3p switch and switching via X2, must not be specified together');
             }
-            const valueOn = 1;
-            const valueOff = 0;
-            this.valueFor1p3pOff = valueOff;
-            if (this.config['1p3pSwitchIsNO'] === true) {
-                this.valueFor1pCharging = valueOff;
-                this.valueFor3pCharging = valueOn;
-            } else {
-                this.valueFor1pCharging = valueOn;
-                this.valueFor3pCharging = valueOff;
-            }
-
-            this.min1p3pSwSec = 305;
-            this.log.info(`Using min time between phase switching of: ${this.min1p3pSwSec} sec`);
+            this.apply1p3pSwitchValues(1, 0);
         }
 
         if (this.isEnWGDefined()) {
-            everythingFine = this.addForeignStateFromConfig(this.config.stateEnWG) && everythingFine;
+            addForeignStateAndTrack(this.config.stateEnWG);
         }
 
         if (this.config.maxPower && this.config.maxPower > 0) {
@@ -1100,9 +939,9 @@ class Kecontact extends utils.Adapter {
             }
         }
         if (this.maxAmperageActive) {
-            everythingFine = this.addForeignStateFromConfig(this.config.stateAmperagePhase1) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateAmperagePhase2) && everythingFine;
-            everythingFine = this.addForeignStateFromConfig(this.config.stateAmperagePhase3) && everythingFine;
+            addForeignStateAndTrack(this.config.stateAmperagePhase1);
+            addForeignStateAndTrack(this.config.stateAmperagePhase2);
+            addForeignStateAndTrack(this.config.stateAmperagePhase3);
             if (everythingFine) {
                 if (
                     !(
@@ -1133,6 +972,17 @@ class Kecontact extends utils.Adapter {
         }
     }
 
+    apply1p3pSwitchValues(valueOn, valueOff) {
+        this.valueFor1p3pOff = valueOff;
+        if (this.config['1p3pSwitchIsNO'] === true) {
+            this.valueFor1pCharging = valueOff;
+            this.valueFor3pCharging = valueOn;
+        } else {
+            this.valueFor1pCharging = valueOn;
+            this.valueFor3pCharging = valueOff;
+        }
+    }
+
     init1p3pSwitching(stateNameFor1p3p) {
         if (!this.isForeignStateSpecified(stateNameFor1p3p)) {
             return true;
@@ -1160,14 +1010,7 @@ class Kecontact extends utils.Adapter {
                     return;
                 }
                 this.stateFor1p3pAck = obj.ack;
-                this.valueFor1p3pOff = valueOff;
-                if (this.config['1p3pSwitchIsNO'] === true) {
-                    this.valueFor1pCharging = valueOff;
-                    this.valueFor3pCharging = valueOn;
-                } else {
-                    this.valueFor1pCharging = valueOn;
-                    this.valueFor3pCharging = valueOff;
-                }
+                this.apply1p3pSwitchValues(valueOn, valueOff);
             } else {
                 this.log.error(`state ${stateNameFor1p3p} not found!`);
             }
@@ -1213,40 +1056,20 @@ class Kecontact extends utils.Adapter {
     }
 
     isMessageFromWallboxOfThisInstance(remote) {
-        return this.hostAddresses.has(remote.address);
+        return udp.isMessageFromWallboxOfThisInstance(this, remote);
     }
 
     sendMessageToOtherInstances(message, remote) {
-        const payload = {
-            sourceAddress: remote.address,
-            message: message.toString().trim(),
-        };
-        try {
-            this.sendTo(this.name, 'wallboxMessage', payload);
-        } catch (err) {
-            this.log.error(`Could not forward wallbox message from ${remote.address}: ${err.message}`);
-        }
+        udp.sendMessageToOtherInstances(this, message, remote);
     }
 
     // handle incomming message from wallbox
     handleWallboxMessage(message, remote) {
-        this.log.debug(`UDP datagram from ${remote.address}:${remote.port}: "${message}"`);
-        if (this.isMessageFromWallboxOfThisInstance(remote)) {
-            // handle only message from wallbox linked to this instance, ignore other wallboxes sending broadcasts
-            // Mark that connection is established by incomming data
-            this.handleMessage(message, 'received');
-        } else {
-            this.sendMessageToOtherInstances(message, remote);
-        }
+        udp.handleWallboxMessage(this, message, remote);
     }
 
-    // handle incomming broadcast message from wallbox
     handleWallboxBroadcast(message, remote) {
-        this.log.debug(`UDP broadcast datagram from ${remote.address}:${remote.port}: "${message}"`);
-        if (this.isMessageFromWallboxOfThisInstance(remote)) {
-            // handle only message from wallbox linked to this instance, ignore other wallboxes sending broadcasts
-            this.handleMessage(message, 'broadcast');
-        }
+        udp.handleWallboxBroadcast(this, message, remote);
     }
 
     handleMessage(message, origin) {
@@ -1293,8 +1116,8 @@ class Kecontact extends utils.Adapter {
     async handleJsonMessage(message) {
         // message auf ID Kennung für Session History prüfen
         if (message.ID >= 100 && message.ID <= 130) {
-            this.log.debug(`History ID received: ${message.ID.substr(1)}`);
-            const sessionid = message.ID.substr(1);
+            this.log.debug(`History ID received: ${message.ID.slice(1)}`);
+            const sessionid = message.ID.slice(1);
             if (this.loadChargingSessions) {
                 this.updateState(this.states[`${sessionid}_json`], JSON.stringify([message]));
             }
@@ -1361,11 +1184,7 @@ class Kecontact extends utils.Adapter {
      * @returns number of strategy (1-4) or 0 if none
      */
     getBatteryStorageStrategy() {
-        const strategy = this.getStateDefault0(this.stateBatteryStrategy);
-        if (strategy > 0) {
-            return strategy;
-        }
-        return this.batteryStrategy;
+        return energy.getBatteryStorageStrategy(this);
     }
 
     /**
@@ -1374,7 +1193,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isNotUsingBatteryWithPrioOnVehicle() {
-        return this.getBatteryStorageStrategy() == 1;
+        return energy.isNotUsingBatteryWithPrioOnVehicle(this);
     }
 
     /**
@@ -1383,7 +1202,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isNotUsingBatteryWithPrioOnBattery() {
-        return this.getBatteryStorageStrategy() == 2;
+        return energy.isNotUsingBatteryWithPrioOnBattery(this);
     }
 
     /**
@@ -1392,7 +1211,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isUsingBatteryForMinimumChargingOfVehicle() {
-        return this.getBatteryStorageStrategy() == 3;
+        return energy.isUsingBatteryForMinimumChargingOfVehicle(this);
     }
 
     /**
@@ -1401,7 +1220,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if this mode is activated
      */
     isUsingBatteryForFullChargingOfVehicle() {
-        return this.getBatteryStorageStrategy() == 4;
+        return energy.isUsingBatteryForFullChargingOfVehicle(this);
     }
 
     /**
@@ -1454,11 +1273,7 @@ class Kecontact extends utils.Adapter {
      */
     getVehicleSoC() {
         const stateVehicleSoC = this.getStateInternal(this.stateVehicleSoC);
-        if (stateVehicleSoC) {
-            if (typeof stateVehicleSoC !== 'string' || stateVehicleSoC.trim() === '') {
-                return this.NO_SOC_DEFINED;
-            }
-        } else {
+        if (typeof stateVehicleSoC !== 'string' || stateVehicleSoC.trim() === '') {
             return this.NO_SOC_DEFINED;
         }
         const vehicleSoC = this.getStateDefault0(stateVehicleSoC);
@@ -1484,135 +1299,35 @@ class Kecontact extends utils.Adapter {
     }
 
     resetChargingSessionData() {
-        this.setStateAck(this.stateChargeTimestamp, null);
-        this.setStateAck(this.stateConsumptionTimestamp, null);
+        charging.resetChargingSessionData(this);
     }
 
     saveChargingSessionData() {
-        const plugTimestamp = this.getStateAsDate(this.statePlugTimestamp);
-        if (plugTimestamp == null) {
-            this.setStateAck(this.stateLastChargeStart, null);
-        } else {
-            this.setStateAck(this.stateLastChargeStart, plugTimestamp.toString());
-        }
-        this.setStateAck(this.stateLastChargeFinish, new Date().toString());
-        this.setStateAck(this.stateLastChargeAmount, this.getStateDefault0(this.stateWallboxChargeAmount) / 1000);
+        charging.saveChargingSessionData(this);
     }
 
     stopCharging() {
-        // only stop charging when wallbox is currently allowed to charge
-        // if wallbox is currently not allowed to charge, skip the stop process, so that we do NOT spam
-        // stopCharging()/'currtime 0 1'
-        // exception: wallbox is still charging although it is disabled, then the stop is repeated (issue #662)
-        if (this.getStateDefaultFalse(this.stateWallboxEnabled)) {
-            if (this.getStateDefault0(this.stateWallboxCurrent) > 0) {
-                this.disabledByAdapter = true;
-                this.sendUdpDatagram(`ena 0`, true);
-                this.log.info(`disable charging station due to current 0`);
-            } else {
-                this.regulateWallbox(0);
-                this.resetChargingSessionData();
-            }
-        } else if (this.getStateDefault0(this.stateWallboxState) == 3) {
-            this.retryStopCharging();
-        }
+        charging.stopCharging(this);
     }
 
-    /**
-     * Repeats 'ena 0' for a limited number of times, if the wallbox is still charging although it is already disabled
-     */
     retryStopCharging() {
-        if (this.stopRetryTimestamp == 0) {
-            // give wallbox some time to process the stop
-            this.stopRetryTimestamp = Date.now();
-            return;
-        }
-        if (
-            this.stopRetryAttempts > this.stopRetryMaxAttempts ||
-            Date.now() - this.stopRetryTimestamp < this.stopRetryInterval
-        ) {
-            return;
-        }
-        this.stopRetryAttempts++;
-        if (this.stopRetryAttempts > this.stopRetryMaxAttempts) {
-            // exceeding the maximum also ensures that this warning is only logged once
-            this.log.warn(
-                `wallbox ignores stop of charging, giving up after ${this.stopRetryMaxAttempts} additional attempts`,
-            );
-            return;
-        }
-        this.stopRetryTimestamp = Date.now();
-        this.disabledByAdapter = true;
-        this.sendUdpDatagram(`ena 0`, true);
-        this.log.warn(
-            `wallbox is still charging although it is disabled, stop charging again (attempt ${this.stopRetryAttempts} of ${this.stopRetryMaxAttempts})`,
-        );
+        charging.retryStopCharging(this);
     }
 
     resetStopRetry() {
-        this.stopRetryAttempts = 0;
-        this.stopRetryTimestamp = 0;
+        charging.resetStopRetry(this);
     }
 
     regulateWallbox(milliAmpere) {
-        let oldValue = 0;
-        if (this.getStateDefaultFalse(this.stateWallboxEnabled) || this.getStateDefault0(this.stateWallboxState) == 3) {
-            oldValue = this.getStateDefault0(this.stateWallboxCurrent);
-        }
-
-        if (this.isNoChargingDueToInteruptedStateOfWallbox(milliAmpere)) {
-            if (milliAmpere > 0) {
-                this.log.debug('No charging due to interupted charging station');
-            }
-            return;
-        }
-
-        const isState5RecoveryAttempt =
-            milliAmpere > 0 && this.isPvAutomaticsActive() && this.getStateDefault0(this.stateWallboxState) == 5;
-        if (isState5RecoveryAttempt) {
-            oldValue = 0;
-        }
-
-        if (milliAmpere != oldValue) {
-            if (milliAmpere == 0) {
-                this.log.info(`stop charging ${this.isMaxPowerCalculation === true ? ' (maxPower)' : ''}`);
-            } else if (oldValue == 0) {
-                this.log.info(
-                    `(re)start charging with ${milliAmpere}mA${this.isMaxPowerCalculation === true ? ' (maxPower)' : ''}`,
-                );
-            } else {
-                const text = `regulate wallbox from ${oldValue} to ${milliAmpere}mA${
-                    this.isMaxPowerCalculation === true ? ' (maxPower)' : ''
-                }`;
-                if (this.isMaxPowerCalculation === true && !this.isVehiclePlugged()) {
-                    this.log.debug(text);
-                } else {
-                    this.logInfoOrDebug(text);
-                }
-            }
-            this.sendUdpDatagram(`currtime ${milliAmpere} 1`, true);
-            if (isState5RecoveryAttempt) {
-                this.state5RecoveryAttempts++;
-                this.state5RecoveryLastAttempt = Date.now();
-            }
-        }
+        charging.regulateWallbox(this, milliAmpere);
     }
 
     initChargingSession() {
-        this.resetChargingSessionData();
-        this.setStateAck(this.statePlugTimestamp, new Date().toString());
-        this.setStateAck(this.stateAuthPlugTimestamp, null);
-        this.setStateAck(this.stateSessionId, null);
-        this.setStateAck(this.stateRfidTag, null);
-        this.setStateAck(this.stateRfidClass, null);
-        this.displayChargeMode();
+        charging.initChargingSession(this);
     }
 
     finishChargingSession() {
-        this.saveChargingSessionData();
-        this.setStateAck(this.statePlugTimestamp, null);
-        this.setStateAck(this.stateAuthPlugTimestamp, null);
-        this.resetChargingSessionData();
+        charging.finishChargingSession(this);
     }
 
     /**
@@ -1639,18 +1354,7 @@ class Kecontact extends utils.Adapter {
      * @returns SoC
      */
     getMinimumBatteryStorageSocForCharging() {
-        const dynamicValue = this.getStateDefault0(this.stateMinimumSoCOfBatteryStorage);
-        const fixValue = this.config.batteryMinSoC;
-        let value;
-        if (dynamicValue > 0 && dynamicValue >= fixValue) {
-            value = dynamicValue;
-        } else {
-            value = fixValue;
-        }
-        if (value > 0 && value <= 100) {
-            return value;
-        }
-        return 0;
+        return energy.getMinimumBatteryStorageSocForCharging(this);
     }
 
     /**
@@ -1661,38 +1365,7 @@ class Kecontact extends utils.Adapter {
      * @returns delta to be added to surplus for available power for charging vehicle.
      */
     getBatteryStoragePower(isFullPowerRequested) {
-        // Beispiel: Surplus = 2000W
-        // Batterie entladen mit 1000W
-        // Max. Leistung Batterie: 2500W
-        const batteryPower =
-            this.getStateDefault0(this.config.stateBatteryCharging) -
-            this.getStateDefault0(this.config.stateBatteryDischarging);
-        if (this.isNotUsingBatteryWithPrioOnBattery()) {
-            if (this.getStateDefault0(this.config.stateBatterySoC) >= this.config.batteryLimitSoC) {
-                if (batteryPower > 0) {
-                    return 0;
-                }
-            } else {
-                return batteryPower - this.getBatteryChargePower();
-            }
-        } else if (
-            this.isNotUsingBatteryWithPrioOnVehicle() ||
-            (this.isUsingBatteryForMinimumChargingOfVehicle() && isFullPowerRequested === false)
-        ) {
-            return batteryPower;
-        } else if (
-            this.isUsingBatteryForFullChargingOfVehicle() ||
-            (this.isUsingBatteryForMinimumChargingOfVehicle() && isFullPowerRequested === true)
-        ) {
-            const maxBatteryPower =
-                this.getStateDefault0(this.config.stateBatterySoC) > this.getMinimumBatteryStorageSocForCharging()
-                    ? this.getBatteryDischargePower()
-                    : 0;
-            return maxBatteryPower + batteryPower;
-        } else {
-            return 0;
-        }
-        return batteryPower;
+        return energy.getBatteryStoragePower(this, isFullPowerRequested);
     }
 
     /**
@@ -1701,7 +1374,7 @@ class Kecontact extends utils.Adapter {
      * @returns power in watts with which battery can be discharged
      */
     getBatteryDischargePower() {
-        return this.config.batteryPower;
+        return energy.getBatteryDischargePower(this);
     }
 
     /**
@@ -1710,10 +1383,7 @@ class Kecontact extends utils.Adapter {
      * @returns power in watts with which battery can be charged
      */
     getBatteryChargePower() {
-        if (this.config.batteryChargePower > 0) {
-            return this.config.batteryChargePower;
-        }
-        return this.config.batteryPower;
+        return energy.getBatteryChargePower(this);
     }
 
     /**
@@ -1723,14 +1393,7 @@ class Kecontact extends utils.Adapter {
      * @returns the available surplus without considering the wallbox power currently used for charging or negative value is case of grid consumption.
      */
     getSurplusWithoutWallbox(isFullBatteryStoragePowerRequested = false) {
-        let power =
-            this.getStateDefault0(this.config.stateSurplus) -
-            this.getStateDefault0(this.config.stateRegard) +
-            this.getBatteryStoragePower(isFullBatteryStoragePowerRequested);
-        if (this.config.statesIncludeWallbox) {
-            power += this.getWallboxPowerInWatts();
-        }
-        return power;
+        return energy.getSurplusWithoutWallbox(this, isFullBatteryStoragePowerRequested);
     }
 
     /**
@@ -1739,14 +1402,7 @@ class Kecontact extends utils.Adapter {
      * @returns the available power in watts not including the wallbox power itself.
      */
     getTotalPower() {
-        let result =
-            this.getStateDefault0(this.config.stateEnergyMeter1) +
-            this.getStateDefault0(this.config.stateEnergyMeter2) +
-            this.getStateDefault0(this.config.stateEnergyMeter3);
-        if (this.wallboxIncluded) {
-            result -= this.getWallboxPowerInWatts();
-        }
-        return result;
+        return energy.getTotalPower(this);
     }
 
     /**
@@ -1755,14 +1411,7 @@ class Kecontact extends utils.Adapter {
      * @returns the maximum grid power allowed in watts
      */
     getMaxGridPower() {
-        if (this.maxGridPowerActive !== true) {
-            return 0;
-        }
-        const maxGridPower = this.getStateDefault0(this.stateMaxGridPower);
-        if (maxGridPower == 0) {
-            return this.config.maxPower;
-        }
-        return maxGridPower;
+        return energy.getMaxGridPower(this);
     }
 
     /**
@@ -1771,13 +1420,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total power available in watts
      */
     getTotalPowerAvailable() {
-        // Wenn keine Leistungsbegrenzung eingestellt ist, dann max. liefern
-        const maxGridPower = this.getMaxGridPower();
-        if (maxGridPower > 0) {
-            this.lastGridPower = this.getTotalPower();
-            return maxGridPower - this.lastGridPower;
-        }
-        return 999999; // return default maximum
+        return energy.getTotalPowerAvailable(this);
     }
 
     /**
@@ -1786,7 +1429,7 @@ class Kecontact extends utils.Adapter {
      * @returns factor for multiplying value to bring them to mA
      */
     getAmperageFactor() {
-        return this.config.amperageUnit === 'A' ? 1000 : 1;
+        return energy.getAmperageFactor(this);
     }
 
     /**
@@ -1795,36 +1438,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total current available in mA
      */
     getTotalAmperageAvailable() {
-        // Wenn keine Leistungsbegrenzung eingestelt ist, dann max. liefern
-        if (this.maxAmperageActive && this.config.maxAmperage > 0) {
-            if (this.getWallboxType() === this.TYPE_D_EDITION) {
-                this.log.warn('Amperage limitation not possible with Keba Deutschland-Edition! Limitation disabled.');
-                this.maxAmperageActive = false;
-            } else {
-                const amperageFactor = this.getAmperageFactor();
-                this.lastAmperagePhase1 = this.getStateDefault0(this.config.stateAmperagePhase1) * amperageFactor;
-                this.lastAmperagePhase2 = this.getStateDefault0(this.config.stateAmperagePhase2) * amperageFactor;
-                this.lastAmperagePhase3 = this.getStateDefault0(this.config.stateAmperagePhase3) * amperageFactor;
-                const amperageWallbox1 = this.getStateDefault0(this.stateWallboxPhase1);
-                const amperageWallbox2 = this.getStateDefault0(this.stateWallboxPhase2);
-                const amperageWallbox3 = this.getStateDefault0(this.stateWallboxPhase3);
-                const amperageAvailable1 = this.config.maxAmperage - (this.lastAmperagePhase1 - amperageWallbox1);
-                const amperageAvailable2 = this.config.maxAmperage - (this.lastAmperagePhase2 - amperageWallbox2);
-                const amperageAvailable3 = this.config.maxAmperage - (this.lastAmperagePhase3 - amperageWallbox3);
-                this.log.debug(
-                    `amperage of mains: ${this.lastAmperagePhase1}/${this.lastAmperagePhase2}/${
-                        this.lastAmperagePhase3
-                    }, amperage of charging station: ${amperageWallbox1}/${amperageWallbox2}/${
-                        amperageWallbox3
-                    } => available: ${amperageAvailable1}/${amperageAvailable2}/${amperageAvailable3}`,
-                );
-                return this.getRoundedAmperage(
-                    Math.min(amperageAvailable1, amperageAvailable2, amperageAvailable3),
-                    true,
-                );
-            }
-        }
-        return this.getRoundedAmperage(this.getMaxCurrent(), true); // return default maximum
+        return energy.getTotalAmperageAvailable(this);
     }
 
     /**
@@ -1833,14 +1447,7 @@ class Kecontact extends utils.Adapter {
      * @returns the total current available in mA
      */
     getMaxCurrentEnWG() {
-        if (this.isEnWGDefined() && this.isEnWGActive()) {
-            if (this.config.dynamicEnWG === true) {
-                const allowedPower = (3 * this.voltage * this.maxCurrentEnWG) / 1000;
-                return this.getAmperage(allowedPower + this.getSurplusWithoutWallbox(), this.get1p3pPhases(), true);
-            }
-            return this.maxCurrentEnWG;
-        }
-        return -1; // no value defined
+        return energy.getMaxCurrentEnWG(this);
     }
 
     /**
@@ -1849,15 +1456,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if EnWG limitation is defined and active
      */
     isEnWGActive() {
-        const stateName = this.config.stateEnWG;
-        const value = this.getStateInternal(stateName);
-        if (typeof value == 'boolean') {
-            return value;
-        } else if (typeof value == 'number') {
-            return value > 0;
-        }
-        this.log.error(`unhandled type ${typeof value} for state ${stateName}`);
-        return false;
+        return energy.isEnWGActive(this);
     }
 
     /**
@@ -1891,7 +1490,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if EnWG limiting is defined oin config
      */
     isEnWGDefined() {
-        return this.isForeignStateSpecified(this.config.stateEnWG);
+        return energy.isEnWGDefined(this);
     }
 
     /**
@@ -2059,13 +1658,7 @@ class Kecontact extends utils.Adapter {
             if (phases <= 0) {
                 phases = this.getStateDefault0(this.stateManualPhases);
             }
-            if (phases <= 0) {
-                phases = 1;
-            }
-            if (phases > 3) {
-                phases = 3;
-            }
-            return phases;
+            return helpers.clampPhaseCount(phases);
         }
         return this.getChargingPhaseCount();
     }
@@ -2084,12 +1677,11 @@ class Kecontact extends utils.Adapter {
                 retVal = this.getStateDefault0(this.stateManualPhases);
                 if (retVal < 0) {
                     this.log.warn(`invalid manual phases count ${retVal} using 1 phases`);
-                    retVal = 1;
                 }
                 if (retVal > 3) {
                     this.log.warn(`invalid manual phases count ${retVal} using 3 phases`);
-                    retVal = 3;
                 }
+                retVal = helpers.clampPhaseCount(retVal);
             }
         }
 
@@ -2203,10 +1795,7 @@ class Kecontact extends utils.Adapter {
      * @returns rounded value according to amperageDelta.
      */
     getRoundedAmperage(amperage, forceRoundOff = false) {
-        if (forceRoundOff === true) {
-            return Math.floor(amperage / this.amperageDelta) * this.amperageDelta;
-        }
-        return Math.round(amperage / this.amperageDelta) * this.amperageDelta;
+        return helpers.roundAmperage(amperage, this.amperageDelta, forceRoundOff);
     }
 
     /**
@@ -2221,11 +1810,10 @@ class Kecontact extends utils.Adapter {
     getAmperage(power, phases, forceRoundOff = false) {
         const addPower = this.getStateDefault0(this.stateAddPower);
         const delta = addPower < 0 ? -addPower : 0;
-        const curr = (((power - delta) / this.voltage) * 1000) / phases;
         this.log.debug(
-            `power: ${power} - ${delta} / voltage: ${this.voltage} * 1000 / delta: ${this.amperageDelta} / phases: ${phases} * delta = ${curr}`,
+            `power: ${power} - ${delta} / voltage: ${this.voltage} * 1000 / delta: ${this.amperageDelta} / phases: ${phases}`,
         );
-        return this.getRoundedAmperage(curr, forceRoundOff);
+        return helpers.powerToAmperage(power, phases, this.voltage, addPower, this.amperageDelta, forceRoundOff);
     }
 
     check1p3pSwitchingRetries() {
@@ -2250,13 +1838,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if minimum charging time was not yet reached
      */
     isContinueDueToMinChargingTime(aktDate, chargeTimestamp) {
-        if (this.minChargeSeconds <= 0 || chargeTimestamp == null) {
-            return false;
-        }
-        if ((aktDate.getTime() - chargeTimestamp.getTime()) / 1000 < this.minChargeSeconds) {
-            return true;
-        }
-        return false;
+        return helpers.isWithinMinTime(aktDate, chargeTimestamp, this.minChargeSeconds);
     }
 
     /**
@@ -2274,10 +1856,7 @@ class Kecontact extends utils.Adapter {
             this.setStateAck(this.stateConsumptionTimestamp, aktDate.toString());
             consumptionTimestamp = aktDate;
         }
-        if ((aktDate.getTime() - consumptionTimestamp.getTime()) / 1000 < this.minConsumptionSeconds) {
-            return true;
-        }
-        return false;
+        return helpers.isWithinMinTime(aktDate, consumptionTimestamp, this.minConsumptionSeconds);
     }
 
     /**
@@ -2287,17 +1866,7 @@ class Kecontact extends utils.Adapter {
      * @returns true if minimum time between switching phased was not yet reached
      */
     isContinueDueToMin1p3pSwTime(aktDate) {
-        if (this.min1p3pSwSec <= 0) {
-            return false;
-        }
-        const sw1p3pDate = this.getStateAsDate(this.state1p3pSwTimestamp);
-        if (sw1p3pDate === null) {
-            return false;
-        }
-        if ((aktDate.getTime() - sw1p3pDate.getTime()) / 1000 < this.min1p3pSwSec) {
-            return true;
-        }
-        return false;
+        return helpers.isWithinMinTime(aktDate, this.getStateAsDate(this.state1p3pSwTimestamp), this.min1p3pSwSec);
     }
 
     /**
@@ -2763,36 +2332,14 @@ class Kecontact extends utils.Adapter {
     }
 
     requestReports() {
-        this.requestDeviceDataReport();
-        this.requestChargingDataReport();
+        udp.requestReports(this);
     }
 
     /**
      * Sets failsafe settings of wallbox (stored persistently) according to config, if they differ from the wallbox values
      */
     checkFailsafe() {
-        const timeout = this.getStateInternal(this.stateWallboxTimeoutFailsafe);
-        const current = this.getStateInternal(this.stateWallboxCurrentFailsafe);
-        if (timeout == null || current == null) {
-            return;
-        }
-        if (this.config.failsafeEnWG === true) {
-            if (this.getNumber(timeout) !== this.failsafeTimeout || this.getNumber(current) !== this.failsafeCurrent) {
-                this.log.info(`activating failsafe with timeout of ${this.failsafeTimeout} seconds`);
-                this.sendUdpDatagram(`failsafe ${this.failsafeTimeout} ${this.failsafeCurrent} 1`, true);
-            } else if (this.isFailsafeTriggered() && !this.disabledByAdapter && !this.isDisabledByX1()) {
-                this.log.info('wallbox is in failsafe mode, enable it again');
-                this.disabledByAdapter = false;
-                this.sendUdpDatagram('ena 1', true);
-                const currentUser = this.getStateDefault0(this.stateWallboxCurrent);
-                if (currentUser >= 6000) {
-                    this.sendUdpDatagram(`curr ${currentUser}`, true);
-                }
-            }
-        } else if (this.getNumber(timeout) !== 0) {
-            this.log.info('deactivating failsafe');
-            this.sendUdpDatagram('failsafe 0 0 1', true);
-        }
+        failsafe.checkFailsafe(this);
     }
 
     /**
@@ -2801,11 +2348,7 @@ class Kecontact extends utils.Adapter {
      * @returns true, if failsafe mode was triggered
      */
     isFailsafeTriggered() {
-        return (
-            !this.getStateDefaultFalse(this.stateWallboxEnabledBySystem) &&
-            this.getStateDefault0(this.stateWallboxOfferedCurrent) ===
-                this.getStateDefault0(this.stateWallboxCurrentFailsafe)
-        );
+        return failsafe.isFailsafeTriggered(this);
     }
 
     /**
@@ -2814,69 +2357,52 @@ class Kecontact extends utils.Adapter {
      * @returns true, if wallbox is disabled by X1
      */
     isDisabledByX1() {
-        const dipSwitch1 = parseInt(this.getStateInternal(this.stateWallboxDipSwitch1), 16);
-        return (dipSwitch1 & this.dipSwitchX1) !== 0 && !this.getStateDefaultFalse(this.stateX1input);
+        return failsafe.isDisabledByX1(this);
     }
 
     /**
      * Sends enable state to wallbox regularly to prevent wallbox from failsafe mode
      */
     sendFailsafeHeartbeat() {
-        // 'ena' with the current state of the wallbox resets the failsafe timer without changing anything
-        this.sendUdpDatagram(`ena ${this.getStateDefaultFalse(this.stateWallboxEnabled) ? 1 : 0}`, true);
-        this.log.debug('failsafe heartbeat sent');
+        failsafe.sendFailsafeHeartbeat(this);
     }
     /**
      * Requests data report with ID 1 from charging station (containing permanent values from charging station)
      */
     requestDeviceDataReport() {
-        const newDate = new Date();
-        if (
-            this.lastDeviceData == null ||
-            newDate.getTime() - this.lastDeviceData.getTime() >= this.intervalDeviceDataUpdate
-        ) {
-            this.sendUdpDatagram('report 1');
-            this.loadChargingSessionsFromWallbox();
-            this.lastDeviceData = newDate;
-        }
+        udp.requestDeviceDataReport(this);
     }
 
     /**
      * Requests data report with ID 2 from charging station (containing general data of charging session)
      */
     requestCurrentChargingSessionDataReport() {
-        this.sendUdpDatagram('report 2');
+        udp.requestCurrentChargingSessionDataReport(this);
     }
 
     /**
      * Requests data report with ID 3 from charging station (containing voltage, amperage and power of charging session)
      */
     requestCurrentChargingValuesDataReport() {
-        this.sendUdpDatagram('report 3');
+        udp.requestCurrentChargingValuesDataReport(this);
     }
 
     /**
      * Requests data report with ID 100 from charging station (containing data from last charging session)
      */
     requestLastChargingSessionDataReport() {
-        this.sendUdpDatagram('report 100');
+        udp.requestLastChargingSessionDataReport(this);
     }
 
     /**
      * Requests all three data reports from charging station
      */
     requestChargingDataReport() {
-        this.requestCurrentChargingSessionDataReport();
-        this.requestCurrentChargingValuesDataReport();
-        this.requestLastChargingSessionDataReport();
+        udp.requestChargingDataReport(this);
     }
 
     loadChargingSessionsFromWallbox() {
-        if (this.loadChargingSessions) {
-            for (let i = 101; i <= 130; i++) {
-                this.sendUdpDatagram(`report ${i}`);
-            }
-        }
+        udp.loadChargingSessionsFromWallbox(this);
     }
 
     async updateState(stateData, value) {
@@ -2892,80 +2418,31 @@ class Kecontact extends utils.Adapter {
             } else if (stateData.common.type == 'boolean') {
                 value = parseInt(value) !== 0;
             }
-            // immediately update power and amperage values to prevent that value is not yet updated by setState()
-            // when doing calculation after processing report 3
-            // no longer needed when using await
-            //if (stateData._id == adapter.namespace + '.' + stateWallboxPower ||
-            //    stateData._id == adapter.namespace + '.' + stateWallboxPhase1 ||
-            //    stateData._id == adapter.namespace + '.' + stateWallboxPhase2 ||
-            //    stateData._id == adapter.namespace + '.' + stateWallboxPhase3) {
-            //    setStateInternal(stateData._id, value);
-            //}
             await this.setStateAckSync(stateData._id, value);
         }
     }
 
     sendUdpDatagram(message, highPriority) {
-        if (highPriority) {
-            this.sendQueue.unshift(message);
-        } else {
-            this.sendQueue.push(message);
-        }
-        if (!this.sendDelayTimer) {
-            this.sendNextQueueDatagram();
-            this.sendDelayTimer = this.setInterval(this.sendNextQueueDatagram.bind(this), 300);
-        }
+        udp.sendUdpDatagram(this, message, highPriority);
     }
 
     sendNextQueueDatagram() {
-        if (this.sendQueue.length === 0) {
-            if (this.sendDelayTimer) {
-                clearInterval(this.sendDelayTimer);
-                this.sendDelayTimer = undefined;
-            }
-            return;
-        }
-        const message = this.sendQueue.shift();
-        if (this.txSocket) {
-            try {
-                this.txSocket.send(message, 0, message.length, this.DEFAULT_UDP_PORT, this.config.host, err => {
-                    // 2nd parameter 'bytes' not needed, therefore only 'err' coded
-                    if (err) {
-                        this.log.warn(`UDP send error for ${this.config.host}:${this.DEFAULT_UDP_PORT}: ${err}`);
-                        return;
-                    }
-                    this.log.debug(`Sent "${message}" to ${this.config.host}:${this.DEFAULT_UDP_PORT}`);
-                });
-            } catch (e) {
-                if (this.log) {
-                    this.log.error(`Error sending message "${message}": ${e}`);
-                }
-            }
-        }
+        udp.sendNextQueueDatagram(this);
+    }
+
+    qualifyStateId(id) {
+        return id.startsWith(`${this.namespace}.`) ? id : `${this.namespace}.${id}`;
     }
 
     getStateInternal(id) {
         if (id == null || typeof id !== 'string' || id.trim().length == 0) {
             return null;
         }
-        let obj = id;
-        if (!obj.startsWith(`${this.namespace}.`)) {
-            obj = `${this.namespace}.${id}`;
-        }
-        return this.currentStateValues[obj];
+        return this.currentStateValues[this.qualifyStateId(id)];
     }
 
     getNumber(value) {
-        if (value) {
-            if (typeof value !== 'number') {
-                value = parseFloat(value);
-                if (isNaN(value)) {
-                    value = 0;
-                }
-            }
-            return value;
-        }
-        return 0;
+        return helpers.toNumber(value);
     }
 
     getStateAsDate(id) {
@@ -2978,11 +2455,7 @@ class Kecontact extends utils.Adapter {
     }
 
     getBoolean(value) {
-        // 'repair' state: VIS boolean control sets value to 0/1 instead of false/true
-        if (typeof value != 'boolean') {
-            return value === 1;
-        }
-        return value;
+        return helpers.toBoolean(value);
     }
 
     getStateDefaultFalse(id) {
@@ -3000,10 +2473,7 @@ class Kecontact extends utils.Adapter {
     }
 
     setStateInternal(id, value) {
-        let obj = id;
-        if (!obj.startsWith(`${this.namespace}.`)) {
-            obj = `${this.namespace}.${id}`;
-        }
+        const obj = this.qualifyStateId(id);
         this.log.silly(`update state ${obj} with value:${value}`);
         this.currentStateValues[obj] = value;
     }
@@ -3026,210 +2496,31 @@ class Kecontact extends utils.Adapter {
     }
 
     async checkFirmware() {
-        if (this.getWallboxModel() == this.MODEL_P30) {
-            try {
-                const response = await axios.get(this.firmwareUrl);
-                this.processFirmwarePage(response.status, response.data);
-            } catch (e) {
-                this.log.warn(`Error requesting firmware url ${this.firmwareUrl}e: ${e}`);
-            }
-        }
-        return;
+        return firmware.checkFirmware(this);
     }
 
     sendWallboxWarning(message) {
-        if (!this.wallboxWarningSent) {
-            this.log.warn(message);
-            this.wallboxWarningSent = true;
-        }
+        firmware.sendWallboxWarning(this, message);
     }
 
     getWallboxModel() {
-        const type = this.getStateInternal(this.stateProduct);
-        if (typeof type !== 'string') {
-            return -1;
-        }
-        if (type.startsWith('KC-P20')) {
-            return this.MODEL_P20;
-        }
-        if (type.startsWith('KC-P30') && type.substr(15, 1) == '-') {
-            return this.MODEL_P30;
-        }
-        if (type.startsWith('BMW-10') && type.substr(15, 1) == '-') {
-            return this.MODEL_BMW;
-        }
-        return 0;
+        return firmware.getWallboxModel(this);
     }
 
     getWallboxType() {
-        const type = this.getStateInternal(this.stateProduct);
-        switch (this.getWallboxModel()) {
-            case -1:
-                return 0;
-            case this.MODEL_P20:
-                switch (type.substr(13, 1)) {
-                    case '0':
-                        return this.TYPE_E_SERIES;
-                    case '1':
-                        this.sendWallboxWarning('KeContact P20 b-series will not be supported!');
-                        return this.TYPE_B_SERIES;
-                    case '2': // c-series
-                    case '3': // c-series + PLC (only P20)
-                    case 'A': // c-series + WLAN
-                    case 'K': // Dienstwagen-Wallbox / Company Car Wall Box MID / Art.no. 126 389
-                        return this.TYPE_C_SERIES;
-                    case 'B': // x-series
-                    case 'C': // x-series + GSM
-                    case 'D': // x-series + GSM + PLC
-                        return this.TYPE_X_SERIES;
-                }
-                break;
-            case this.MODEL_P30:
-                if (type.endsWith('-DE')) {
-                    // KEBA says there's only one ID: KC-P30-EC220112-000-DE
-                    this.sendWallboxWarning(
-                        'Keba KeContact P30 Deutschland-Edition detected. Regulation may be inaccurate.',
-                    );
-                    return this.TYPE_D_EDITION;
-                }
-            // fall through
-            case this.MODEL_BMW:
-                switch (type.substr(13, 1)) {
-                    case '0':
-                        return this.TYPE_E_SERIES;
-                    case '1':
-                        this.sendWallboxWarning('KeContact P30 b-series will not be supported!');
-                        return this.TYPE_B_SERIES;
-                    case '2':
-                        return this.TYPE_C_SERIES;
-                    case '3':
-                        this.sendWallboxWarning('KeContact P30 a-series will not be supported!');
-                        return this.TYPE_A_SERIES;
-                    case 'B': // x-series WLAN
-                    case 'C': // x-series WLAN + 3G
-                    case 'E': // x-series WLAN + 4G
-                    case 'G': // x-series 3G
-                    case 'H': // x-series 4G
-                    case 'U': // KC-P30-EC2204U2-M0R-CC (Company Car Wall Box MID     - GREEN EDITION),
-                        //       KC-P30-EC2204U2-E00-PV (Photovoltaic Wallbox Cable   - PV-Edition),
-                        //       KC-P30-ES2400U2-E00-PV (Photovoltaic WallBox Shutter - PV-Edition)
-                        return this.TYPE_X_SERIES;
-                }
-                break;
-            default:
-        }
-        if (!this.wallboxUnknownSent) {
-            this.sendSentryMessage(`unknown wallbox type ${type}`);
-            this.wallboxUnknownSent = true;
-        }
-        return 0;
+        return firmware.getWallboxType(this);
     }
 
     sendSentryMessage(msg) {
-        this.log.error(msg);
-        if (this.supportsFeature && this.supportsFeature('PLUGINS')) {
-            const sentryInstance = this.getPluginInstance('sentry');
-            if (sentryInstance) {
-                sentryInstance.getSentryObject().captureException(msg);
-            }
-        }
+        firmware.sendSentryMessage(this, msg);
     }
 
     getFirmwareRegEx() {
-        switch (this.getWallboxModel()) {
-            case -1:
-                return 0;
-            case this.MODEL_P30:
-                switch (this.getWallboxType()) {
-                    case this.TYPE_C_SERIES:
-                    case this.TYPE_D_EDITION:
-                        return this.regexP30cSeries;
-                    case this.TYPE_X_SERIES:
-                        return this.regexP30xSeries;
-                    default:
-                        return null;
-                }
-            case this.MODEL_P20: // as mail of Keba on 06th august 2021 there will be no forther firmware updates
-            case this.MODEL_BMW:
-            default:
-                return null;
-        }
+        return firmware.getFirmwareRegEx(this);
     }
 
     processFirmwarePage(statusCode, body) {
-        const prefix = 'Keba firmware check: ';
-        if (statusCode != 200) {
-            this.log.warn(`Firmware page could not be loaded (${statusCode})`);
-        } else if (body) {
-            const regexPattern = this.getFirmwareRegEx();
-            if (!regexPattern || regexPattern == null) {
-                return;
-            }
-            regexPattern.lastIndex = 0;
-            let match;
-            let found = false;
-            let firmwareVersion = null;
-            while ((match = regexPattern.exec(body)) !== null) {
-                found = true;
-                const element = match[1];
-                this.log.debug(`${prefix}section found, examing ${element} ...`);
-                if (element == null || element.length == 0) {
-                    this.log.warn(`${prefix}empty section found`);
-                } else {
-                    this.regexFirmware.lastIndex = 0;
-                    const versionMatch = this.regexFirmware.exec(element);
-                    if (versionMatch) {
-                        if (versionMatch[1].length > 0) {
-                            this.log.debug(`${prefix}found firmware ${versionMatch[1]}`);
-                            if (firmwareVersion == null || firmwareVersion < versionMatch[1]) {
-                                firmwareVersion = versionMatch[1];
-                            }
-                        } else {
-                            this.log.warn(`${prefix}empty firmware found in ${element}`);
-                        }
-                    } else {
-                        this.log.warn(`${prefix}no firmware found in ${element}`);
-                    }
-                }
-            }
-            if (found == false) {
-                this.log.warn(`${prefix}no section found`);
-                this.log.debug(body);
-                return false;
-            }
-            this.setStateAck(this.stateFirmwareAvailable, firmwareVersion);
-            const lastFirmwareNotified = this.getStateInternal(this.stateFirmwareNotification);
-            if (lastFirmwareNotified !== firmwareVersion) {
-                if (lastFirmwareNotified && lastFirmwareNotified != '') {
-                    const text = I18n.translate('newFirmware', firmwareVersion);
-                    this.registerNotification('kecontact', 'update', `${text}`);
-                }
-                this.setStateAck(this.stateFirmwareNotification, firmwareVersion);
-            }
-            if (this.getWallboxType() !== this.TYPE_X_SERIES) {
-                let currFirmware = this.getStateInternal(this.stateFirmware);
-                this.regexCurrFirmware.lastIndex = 0;
-                const currFirmwareList = this.regexCurrFirmware.exec(currFirmware);
-                if (currFirmwareList) {
-                    currFirmware = `${currFirmwareList[1]}`;
-                } else {
-                    this.log.error(`${prefix}current firmare unknown: ${currFirmware}`);
-                    currFirmware = 'unknown';
-                }
-
-                // Update check only for c-/e-Series, x-Series texts not comaptible
-                if (firmwareVersion != null && firmwareVersion == currFirmware) {
-                    this.log.info(`${prefix}latest firmware installed`);
-                } else {
-                    this.log.warn(
-                        `${prefix}current firmware ${currFirmware}, <a href="${this.firmwareUrl}">new firmware ${firmwareVersion} available</a>`,
-                    );
-                }
-            }
-        } else {
-            this.log.warn(`${prefix}empty page, status code ${statusCode}`);
-        }
-        return true;
+        return firmware.processFirmwarePage(this, statusCode, body);
     }
 
     createHistory() {
@@ -3243,250 +2534,21 @@ class Kecontact extends utils.Adapter {
         });
         // create Datapoints for 31 Sessions
         for (let i = 0; i <= 30; i++) {
-            let session = '';
-            if (i < 10) {
-                session = '0';
-            }
-
-            this.setObject(`Sessions.Session_${session}${i}`, {
+            const sessionIndex = i < 10 ? `0${i}` : `${i}`;
+            this.setObject(`Sessions.Session_${sessionIndex}`, {
                 type: 'channel',
                 common: {
-                    name: `Session_${session}${i} Statistics`,
+                    name: `Session_${sessionIndex} Statistics`,
                 },
                 native: {},
             });
-
-            this.setObject(`Sessions.Session_${session}${i}.json`, {
-                type: 'state',
-                common: {
-                    name: 'Raw json string from Wallbox',
-                    type: 'string',
-                    role: 'json',
-                    read: true,
-                    write: false,
-                    desc: 'RAW_Json message',
-                },
-                native: {
-                    udpKey: `${session + i}_json`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.sessionid`, {
-                type: 'state',
-                common: {
-                    name: 'SessionID of Charging Session',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'unique Session ID',
-                },
-                native: {
-                    udpKey: `${session + i}_Session ID`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.currentHardware`, {
-                type: 'state',
-                common: {
-                    name: 'Maximum Current of Hardware',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Maximum Current that can be supported by hardware',
-                    unit: 'mA',
-                },
-                native: {
-                    udpKey: `${session + i}_Curr HW`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.eStart`, {
-                type: 'state',
-                common: {
-                    name: 'Energy Counter Value at Start',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Total Energy Consumption at beginning of Charging Session',
-                    unit: 'Wh',
-                },
-                native: {
-                    udpKey: `${session + i}_E start`,
-                    udpMultiplier: 0.1,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.ePres`, {
-                type: 'state',
-                common: {
-                    name: 'Charged Energy in Current Session',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Energy Transfered in Current Charging Session',
-                    unit: 'Wh',
-                },
-                native: {
-                    udpKey: `${session + i}_E pres`,
-                    udpMultiplier: 0.1,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.started_s`, {
-                type: 'state',
-                common: {
-                    name: 'Time or Systemclock at Charging Start in Seconds',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Systemclock since System Startup at Charging Start',
-                    unit: 's',
-                },
-                native: {
-                    udpKey: `${session + i}_started[s]`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.ended_s`, {
-                type: 'state',
-                common: {
-                    name: 'Time or Systemclock at Charging End in Seconds',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Systemclock since System Startup at Charging End',
-                    unit: 's',
-                },
-                native: {
-                    udpKey: `${session + i}_ended[s]`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.started`, {
-                type: 'state',
-                common: {
-                    name: 'Time at Start of Charging',
-                    type: 'string',
-                    role: 'date',
-                    read: true,
-                    write: false,
-                    desc: 'Time at Charging Session Start',
-                },
-                native: {
-                    udpKey: `${session + i}_started`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.ended`, {
-                type: 'state',
-                common: {
-                    name: 'Time at End of Charging',
-                    type: 'string',
-                    role: 'date',
-                    read: true,
-                    write: false,
-                    desc: 'Time at Charging Session End',
-                },
-                native: {
-                    udpKey: `${session + i}_ended`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.reason`, {
-                type: 'state',
-                common: {
-                    name: 'Reason for End of Session',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Reason for End of Charging Session',
-                },
-                native: {
-                    udpKey: `${session + i}_reason`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.timeQ`, {
-                type: 'state',
-                common: {
-                    name: 'Time Sync Quality',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Time Synchronisation Mode',
-                },
-                native: {
-                    udpKey: `${session + i}_timeQ`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.rfid_tag`, {
-                type: 'state',
-                common: {
-                    name: 'RFID Tag of Card used to Start/Stop Session',
-                    type: 'string',
-                    role: 'text',
-                    read: true,
-                    write: false,
-                    desc: 'RFID Token used for Charging Session',
-                },
-                native: {
-                    udpKey: `${session + i}_RFID tag`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.rfid_class`, {
-                type: 'state',
-                common: {
-                    name: 'RFID Class of Card used to Start/Stop Session',
-                    type: 'string',
-                    role: 'text',
-                    read: true,
-                    write: false,
-                    desc: 'RFID Class used for Session',
-                },
-                native: {
-                    udpKey: `${session + i}_RFID class`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.serial`, {
-                type: 'state',
-                common: {
-                    name: 'Serialnumber of Device',
-                    type: 'string',
-                    role: 'text',
-                    read: true,
-                    write: false,
-                    desc: 'Serial Number of Device',
-                },
-                native: {
-                    udpKey: `${session + i}_Serial`,
-                },
-            });
-
-            this.setObject(`Sessions.Session_${session}${i}.sec`, {
-                type: 'state',
-                common: {
-                    name: 'Current State of Systemclock',
-                    type: 'number',
-                    role: 'value',
-                    read: true,
-                    write: false,
-                    desc: 'Current State of System Clock since Startup of Device',
-                },
-                native: {
-                    udpKey: `${session + i}_Sec`,
-                },
-            });
+            for (const definition of helpers.getSessionStateDefinitions()) {
+                this.setObject(`Sessions.Session_${sessionIndex}.${definition.suffix}`, {
+                    type: 'state',
+                    common: definition.common,
+                    native: { ...definition.native, udpKey: `${sessionIndex}_${definition.native.udpKey}` },
+                });
+            }
         }
     }
 }
